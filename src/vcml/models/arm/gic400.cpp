@@ -1094,23 +1094,27 @@ u32 gic400::vifctrl::read_lr(size_t idx) {
 void gic400::vifctrl::write_vmcr(u32 val) {
     size_t cpu = get_cpu(*this, "vmcr");
 
-    u8 pmask = extract(val, 27, 5);
-    u8 bpr = extract(val, 21, 2);
-    u32 ctlr = extract(val, 0, 10);
+    u32 pmask = extract(val, 27, 5);
+    u32 bpr = extract(val, 21, 3);
+    u32 abpr = extract(val, 18, 3);
+    u32 ctlr = extract(val, 0, 10) & GICC_CTLR_MASK;
 
     m_parent->vcpuif.pmr.bank(cpu) = pmask << 3;
-    m_parent->vcpuif.bpr.bank(cpu) = bpr;
+    m_parent->vcpuif.bpr.bank(cpu) = std::max<u32>(bpr, VIRT_BPR_MIN);
+    m_parent->vcpuif.abpr.bank(cpu) = std::max<u32>(abpr, VIRT_ABPR_MIN);
     m_parent->vcpuif.ctlr.bank(cpu) = ctlr;
+    m_parent->update(true);
 }
 
 u32 gic400::vifctrl::read_vmcr() {
     size_t cpu = get_cpu(*this, "vmcr");
 
-    u8 pmask = extract(m_parent->vcpuif.pmr.bank(cpu), 3, 5);
-    u8 bpr = extract(m_parent->vcpuif.bpr.bank(cpu), 0, 2);
+    u32 pmask = extract(m_parent->vcpuif.pmr.bank(cpu), 3, 5);
+    u32 bpr = extract(m_parent->vcpuif.bpr.bank(cpu), 0, 3);
+    u32 abpr = extract(m_parent->vcpuif.abpr.bank(cpu), 0, 3);
     u32 ctlr = extract(m_parent->vcpuif.ctlr.bank(cpu), 0, 10);
 
-    return (pmask << 27 | bpr << 21 | ctlr);
+    return (pmask << 27) | (bpr << 21) | (abpr << 18) | ctlr;
 }
 
 void gic400::vifctrl::write_apr(u32 val) {
@@ -1169,6 +1173,7 @@ gic400::vifctrl::vifctrl(const sc_module_name& nm):
     lr.on_write(&vifctrl::write_lr);
     lr.on_read(&vifctrl::read_lr);
 
+    vmcr.set_banked();
     vmcr.allow_read_write();
     vmcr.on_read(&vifctrl::read_vmcr);
     vmcr.on_write(&vifctrl::write_vmcr);
