@@ -142,8 +142,11 @@ void ethoc::rx_process() {
 }
 
 void ethoc::tx_poll() {
-    if (irq.read())
+    if (irq.read() || num_txbd() == 0)
         return;
+
+    if (m_tx_idx >= num_txbd())
+        m_tx_idx = 0;
 
     descriptor bd = current_txbd();
     if (!(bd.info & TXBD_RD))
@@ -169,8 +172,11 @@ void ethoc::tx_poll() {
 }
 
 void ethoc::rx_poll() {
-    if (irq.read())
+    if (irq.read() || num_rxbd() == 0)
         return;
+
+    if (m_rx_idx < num_txbd() || m_rx_idx >= ETHOC_NUMBD)
+        m_rx_idx = num_txbd();
 
     descriptor bd = current_rxbd();
     if (!(bd.info & RXBD_E))
@@ -266,6 +272,12 @@ void ethoc::interrupt(int source) {
 }
 
 void ethoc::write_moder(u32 val) {
+    if (val & MODER_RST) {
+        log_debug("ethoc reset");
+        val &= ~MODER_RST;
+        reset();
+    }
+
     if ((val & MODER_TXEN) && !m_tx_enabled) {
         log_debug("ethoc transmitter enabled");
         m_tx_enabled = true;
@@ -290,12 +302,6 @@ void ethoc::write_moder(u32 val) {
         m_rx_enabled = false;
     }
 
-    if (val & MODER_RST) {
-        log_debug("ethoc reset");
-        val &= ~MODER_RST;
-        reset();
-    }
-
     moder = val;
 }
 
@@ -312,7 +318,15 @@ void ethoc::write_int_mask(u32 data) {
 }
 
 void ethoc::write_tx_bd_num(u32 data) {
-    tx_bd_num = data & TX_BD_NUM_M;
+    u32 num = data & TX_BD_NUM_M;
+    if (num > ETHOC_NUMBD)
+        return;
+
+    tx_bd_num = num;
+    if (m_tx_idx >= num_txbd())
+        m_tx_idx = 0;
+    if (m_rx_idx < num_txbd() || m_rx_idx >= ETHOC_NUMBD)
+        m_rx_idx = num_txbd();
     log_debug("ethoc num bd tx = %zu rx = %zu", num_txbd(), num_rxbd());
 }
 
@@ -564,6 +578,8 @@ void ethoc::reset() {
     eth_hash1_adr = 0;
     eth_txctrl = 0;
 
+    m_tx_enabled = false;
+    m_rx_enabled = false;
     m_tx_idx = 0;
     m_rx_idx = num_txbd();
 
