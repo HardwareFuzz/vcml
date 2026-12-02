@@ -431,6 +431,10 @@ void gic400::distif::write_sgir(u32 value) {
 void gic400::distif::write_spendsgir(u8 value, size_t idx) {
     size_t cpu = get_cpu(*this, "sgis");
 
+    value &= bitmask(m_parent->get_cpu_num());
+    if (value == 0)
+        return;
+
     size_t mask = bit(cpu);
     size_t irq = idx;
 
@@ -442,6 +446,10 @@ void gic400::distif::write_spendsgir(u8 value, size_t idx) {
 
 void gic400::distif::write_cpendsgir(u8 value, size_t idx) {
     size_t cpu = get_cpu(*this, "sgic");
+
+    value &= bitmask(m_parent->get_cpu_num());
+    if (value == 0)
+        return;
 
     size_t mask = bit(cpu);
     size_t irq = idx;
@@ -790,7 +798,7 @@ u32 gic400::cpuif::read_iar(bool debug) {
         u32 pending = m_parent->distif.spendsgir.bank(cpu, irq);
 
         size_t src_cpu = ctz(pending);
-        VCML_ERROR_ON(src_cpu > 8, "invalid src_cpu: %zu", src_cpu);
+        VCML_ERROR_ON(src_cpu >= NCPU, "invalid src_cpu: %zu", src_cpu);
         m_parent->distif.set_sgi_pending(bit(src_cpu), irq, cpu, false);
 
         // check if SGI is not pending from any CPUs
