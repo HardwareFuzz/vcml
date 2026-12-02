@@ -103,8 +103,11 @@ void flash::decode(u8 val) {
         break;
 
     case CMD_BULK_ERASE:
-        disk.seek(0);
-        disk.wzero(size());
+        if (m_write_enable) {
+            disk.seek(0);
+            disk.wzero(size());
+            m_write_enable = false;
+        }
         m_state = STATE_IDLE;
         break;
 
@@ -134,14 +137,24 @@ void flash::complete() {
         m_state = STATE_PROGRAMMING;
         break;
 
+    case CMD_WRITE_STATUS:
+        m_write_enable = false;
+        m_state = STATE_IDLE;
+        break;
+
     case CMD_SECTOR_ERASE:
-        disk.seek(m_address);
-        disk.wzero(sector_size());
+        if (m_write_enable) {
+            u64 base = (m_address & ~(sector_size() - 1)) % size();
+            disk.seek(base);
+            disk.wzero(sector_size());
+            m_write_enable = false;
+        }
         m_state = STATE_IDLE;
         break;
 
     default:
         log_error("unknown command code (0x%02x)", m_command);
+        m_state = STATE_IDLE;
         break;
     }
 }
@@ -154,9 +167,10 @@ u8 flash::process(u8 mosi) {
     }
 
     case STATE_COLLECTING: {
-        m_buffer[m_len] = mosi;
+        if (m_len < (int)sizeof(m_buffer))
+            m_buffer[m_len] = mosi;
         m_len++;
-        if (m_len == m_needed)
+        if (m_len >= m_needed)
             complete();
         return 0;
     }
@@ -197,6 +211,18 @@ void flash::spi_transport(const spi_target_socket& socket, spi_payload& tx) {
         tx.miso = process(tx.mosi & tx.mask) & tx.mask;
 }
 
+void flash::gpio_notify(const gpio_target_socket& socket, bool state) {
+    if (&socket == &cs_in && !state) {
+        if (m_state == STATE_PROGRAMMING)
+            m_write_enable = false;
+        m_pos = 0;
+        m_len = 0;
+        m_needed = 0;
+        m_state = STATE_IDLE;
+        m_command = CMD_NOP;
+    }
+}
+
 flash::flash(const sc_module_name& nm, const string& dev):
     component(nm),
     spi_host(),
@@ -228,6 +254,7 @@ void flash::reset() {
     m_pos = 0;
     m_len = 0;
     m_needed = 0;
+    m_write_enable = false;
     m_state = STATE_IDLE;
     m_command = CMD_NOP;
     disk.flush();

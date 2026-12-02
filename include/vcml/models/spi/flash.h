@@ -79,6 +79,8 @@ private:
 
     virtual void spi_transport(const spi_target_socket& socket,
                                spi_payload& tx) override;
+    virtual void gpio_notify(const gpio_target_socket& socket,
+                             bool state) override;
 
 public:
     property<string> device;
