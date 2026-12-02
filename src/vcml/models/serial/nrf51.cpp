@@ -32,8 +32,9 @@ enum errorsrc_bits : u32 {
 };
 
 enum config_bits : u32 {
-    CONFIG_HWFC = bit(1),
+    CONFIG_HWFC = bit(0),
     CONFIG_PARITY = bitmask(3, 1),
+    CONFIG_MASK = CONFIG_HWFC | CONFIG_PARITY,
 };
 
 static baud_t nrf51_baud(u32 val) {
@@ -87,32 +88,38 @@ u32 nrf51::read_rxd() {
 }
 
 void nrf51::write_startrx(u32 val) {
-    m_rx_enabled = (val == 1u);
+    if (val == 1u)
+        m_rx_enabled = true;
     startrx = val;
     update();
 }
 
 void nrf51::write_stoprx(u32 val) {
-    m_rx_enabled = !(val == 1u);
+    if (val == 1u)
+        m_rx_enabled = false;
     stoprx = val;
     update();
 }
 
 void nrf51::write_starttx(u32 val) {
-    m_tx_enabled = (val == 1u);
+    if (val == 1u)
+        m_tx_enabled = true;
     starttx = val;
     update();
 }
 
 void nrf51::write_stoptx(u32 val) {
-    m_tx_enabled = !(val == 1u);
+    if (val == 1u)
+        m_tx_enabled = false;
     stoptx = val;
     update();
 }
 
 void nrf51::write_suspend(u32 val) {
-    m_rx_enabled = !(val == 1u);
-    m_tx_enabled = !(val == 1u);
+    if (val == 1u) {
+        m_rx_enabled = false;
+        m_tx_enabled = false;
+    }
     suspend = val;
     update();
 }
@@ -125,19 +132,19 @@ void nrf51::write_enable(u32 val) {
 
 void nrf51::write_inten(u32 val) {
     if (is_enabled())
-        inten = val;
+        inten = val & INTEN_MASK;
     update();
 }
 
 void nrf51::write_intenset(u32 val) {
     if (is_enabled())
-        inten |= val;
+        inten |= (val & INTEN_MASK);
     update();
 }
 
 void nrf51::write_intenclr(u32 val) {
     if (is_enabled())
-        inten &= ~val;
+        inten &= ~(val & INTEN_MASK);
     update();
 }
 
@@ -170,6 +177,7 @@ void nrf51::write_config(u32 val) {
     if (is_enabled())
         log_warn("changing configuration while UART active");
 
+    config = val & CONFIG_MASK;
     if ((val & CONFIG_PARITY) == CONFIG_PARITY)
         serial_tx.set_parity(SERIAL_PARITY_MARK);
     else
@@ -199,6 +207,7 @@ void nrf51::serial_receive(u8 data) {
 
     if (m_fifo.size() >= FIFO_SIZE) {
         log_warn("FIFO buffer overflow, data dropped");
+        errsrc |= ERRORSRC_OVERRUN;
         m_fifo.pop();
     }
 
@@ -318,6 +327,9 @@ void nrf51::reset() {
     m_enabled = false;
     m_rx_enabled = false;
     m_tx_enabled = false;
+
+    serial_tx.set_baud(nrf51_baud(baudrate));
+    serial_tx.set_parity(SERIAL_PARITY_NONE);
 
     update();
 }
