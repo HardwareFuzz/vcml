@@ -70,6 +70,10 @@ public:
     virtual ~spi2sd();
     VCML_KIND(spi::spi2sd);
 
+    virtual void reset() override;
+
+    virtual void gpio_notify(const gpio_target_socket& socket) override;
+
     virtual void spi_transport(const spi_target_socket& socket,
                                spi_payload& spi) override;
 };

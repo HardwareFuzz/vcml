@@ -30,7 +30,7 @@ u8 spi2sd::new_command(u8 val) {
 u8 spi2sd::do_spi_transport(u8 mosi) {
     switch (m_state) {
     case IDLE:
-        if (mosi <= 0x7f)
+        if ((mosi & 0xc0) == 0x40)
             return new_command(mosi);
         return 0xff;
 
@@ -53,7 +53,8 @@ u8 spi2sd::do_spi_transport(u8 mosi) {
     }
 
     case DO_RESPONSE: {
-        if (m_rspbytes < m_cmd.resp_len)
+        if (m_rspbytes < m_cmd.resp_len &&
+            m_rspbytes < sizeof(m_cmd.response))
             return m_cmd.response[m_rspbytes++];
 
         switch (m_cmd.status) {
@@ -72,14 +73,14 @@ u8 spi2sd::do_spi_transport(u8 mosi) {
     }
 
     case TX_STANDBY: {
-        if (mosi <= 0x7f)
+        if ((mosi & 0xc0) == 0x40)
             return new_command(mosi);
         m_state = TX_SENDING;
         return SPITX_GO;
     }
 
     case TX_SENDING: {
-        if (mosi <= 0x7f)
+        if ((mosi & 0xc0) == 0x40)
             return new_command(mosi);
 
         sd_data tx;
@@ -98,16 +99,16 @@ u8 spi2sd::do_spi_transport(u8 mosi) {
             m_state = IDLE;
             break;
         case SDTX_ERR_ILLEGAL:
-            return SPITX_ERR;
         default:
-            VCML_ERROR("card returned status error");
+            m_state = IDLE;
+            return SPITX_ERR;
         }
 
         return tx.data;
     }
 
     case RX_STANDBY: {
-        if (mosi <= 0x7f)
+        if ((mosi & 0xc0) == 0x40)
             return new_command(mosi);
 
         switch (mosi) {
@@ -150,10 +151,9 @@ u8 spi2sd::do_spi_transport(u8 mosi) {
             m_state = IDLE;
             return SPIRX_ERR_WR;
         case SDRX_ERR_ILLEGAL:
+        default:
             m_state = IDLE;
             return SPIRX_ERR_WR;
-        default:
-            VCML_ERROR("card returned invalid write response");
         }
 
         return 0xff;
@@ -181,6 +181,22 @@ spi2sd::spi2sd(const sc_module_name& nm):
 
 spi2sd::~spi2sd() {
     // nothing to do
+}
+
+void spi2sd::reset() {
+    component::reset();
+    m_state = IDLE;
+    m_argbytes = 0;
+    m_rspbytes = 0;
+    m_cmd = sd_command();
+}
+
+void spi2sd::gpio_notify(const gpio_target_socket& socket) {
+    if (&socket == &cs && cs != cs_active_high) {
+        m_state = IDLE;
+        m_argbytes = 0;
+        m_rspbytes = 0;
+    }
 }
 
 void spi2sd::spi_transport(const spi_target_socket& socket, spi_payload& spi) {
