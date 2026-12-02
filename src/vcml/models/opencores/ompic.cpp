@@ -36,7 +36,7 @@ void ompic::write_control(u32 val, size_t core_idx) {
     u32 dest = OMPIC_DEST(val);
     u32 data = OMPIC_DATA(val);
 
-    if (dest >= m_num_cores) {
+    if ((val & CTRL_IRQ_GEN) && dest >= m_num_cores) {
         log_warn("illegal interrupt request ignored");
         log_warn(" core: cpu%d", self);
         log_warn(" dest: cpu%d", dest);
@@ -45,6 +45,13 @@ void ompic::write_control(u32 val, size_t core_idx) {
     }
 
     m_control[core_idx] = val;
+    if (val & CTRL_IRQ_ACK) {
+        log_debug("cpu%d acknowledges interrupt", self);
+        if (!irq[self].read())
+            log_debug("no pending interrupt for cpu%d", self);
+        irq[self] = false;
+    }
+
     if (val & CTRL_IRQ_GEN) {
         m_status[dest] = self << 16 | data;
         log_debug("cpu%d triggers interrupt on cpu%d (data: 0x%04x)", self,
@@ -52,13 +59,6 @@ void ompic::write_control(u32 val, size_t core_idx) {
         if (irq[dest].read())
             log_debug("interrupt already pending for cpu%d", dest);
         irq[dest] = true;
-    }
-
-    if (val & CTRL_IRQ_ACK) {
-        log_debug("cpu%d acknowledges interrupt", self);
-        if (!irq[self].read())
-            log_debug("no pending interrupt for cpu%d", self);
-        irq[self] = false;
     }
 }
 
@@ -103,6 +103,16 @@ ompic::~ompic() {
     delete[] status;
     delete[] m_control;
     delete[] m_status;
+}
+
+void ompic::reset() {
+    peripheral::reset();
+    for (unsigned int core = 0; core < m_num_cores; core++) {
+        m_control[core] = 0;
+        m_status[core] = 0;
+        if (irq.exists(core))
+            irq[core] = false;
+    }
 }
 
 VCML_EXPORT_MODEL(vcml::opencores::ompic, name, args) {

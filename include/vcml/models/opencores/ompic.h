@@ -41,7 +41,7 @@ private:
     ompic(const ompic&);
 
 public:
-    enum control_bits { CTRL_IRQ_GEN = 1 << 30, CTRL_IRQ_ACK = 1 << 31 };
+    enum control_bits : u32 { CTRL_IRQ_GEN = 1u << 30, CTRL_IRQ_ACK = 1u << 31 };
 
     reg<u32>** control;
     reg<u32>** status;
@@ -52,6 +52,8 @@ public:
     ompic(const sc_module_name& name, unsigned int num_cores);
     virtual ~ompic();
     VCML_KIND(opencores::ompic);
+
+    virtual void reset() override;
 };
 
 } // namespace opencores
