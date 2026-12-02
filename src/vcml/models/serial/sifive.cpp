@@ -109,7 +109,7 @@ void sifive::update_rx() {
 void sifive::tx_thread() {
     while (true) {
         wait(m_txev);
-        while (!m_tx_fifo.empty()) {
+        while (is_tx_enabled() && !m_tx_fifo.empty()) {
             serial_tx.send(m_tx_fifo.front());
             m_tx_fifo.pop();
             update_tx();
@@ -122,8 +122,10 @@ u32 sifive::read_txdata() {
 }
 
 u32 sifive::read_rxdata() {
-    if (is_rx_empty())
+    if (m_rx_fifo.empty()) {
+        update_rx();
         return RXDATA_EMPTY;
+    }
 
     u32 val = m_rx_fifo.front();
     m_rx_fifo.pop();
@@ -132,7 +134,7 @@ u32 sifive::read_rxdata() {
 }
 
 void sifive::write_txdata(u32 val) {
-    if (!is_tx_full())
+    if (m_tx_fifo.size() < tx_fifo_size)
         m_tx_fifo.push(val & 0xff);
 
     update_tx();
@@ -198,11 +200,13 @@ sifive::sifive(const sc_module_name& nm):
     serial_rx("serial_rx") {
     txdata.sync_always();
     txdata.allow_read_write();
+    txdata.no_writeback();
     txdata.on_write(&sifive::write_txdata);
     txdata.on_read(&sifive::read_txdata);
 
     rxdata.sync_always();
     rxdata.allow_read_write();
+    rxdata.no_writeback();
     rxdata.on_read(&sifive::read_rxdata);
     rxdata.on_write(ignore_write);
 
@@ -247,10 +251,20 @@ void sifive::reset() {
     m_tx_fifo = {};
     m_rx_fifo = {};
 
-    tx_irq = false;
-    rx_irq = false;
+    serial_tx.set_baud(SERIAL_115200BD);
+    serial_tx.set_data_width(SERIAL_8_BITS);
+    serial_tx.set_parity(SERIAL_PARITY_NONE);
+    serial_tx.set_stop_bits(SERIAL_STOP_1);
 
-    div = clock_hz() / serial_tx.baud();
+    hz_t clk_hz = clock_hz();
+    baud_t baud = serial_tx.baud();
+    if (baud > 0 && clk_hz > baud)
+        div = (clk_hz / baud - 1) & 0xffffu;
+    else
+        div = 0;
+
+    update_tx();
+    update_rx();
 }
 
 VCML_EXPORT_MODEL(vcml::serial::sifive, name, args) {
