@@ -1055,14 +1055,9 @@ void gic400::vifctrl::write_lr(u32 val, size_t idx) {
         set_lr_physid(idx, cpu, physid);
     }
 
-    if (state & 1)
-        set_lr_pending(idx, cpu, true);
-    if (state & 2)
-        set_lr_active(idx, cpu, true);
-    if (state == 0) {
-        set_lr_pending(idx, cpu, false);
-        set_lr_active(idx, cpu, false);
-    }
+    set_lr_pending(idx, cpu, (state & 1) != 0);
+    set_lr_active(idx, cpu, (state & 2) != 0);
+    set_lr_group(idx, cpu, extract(val, 30, 1) ? GRP1 : GRP0);
 
     u32 prio = extract(val, 23, 5);
     u16 irq = extract(val, 0, 10);
@@ -1530,7 +1525,7 @@ void gic400::update(bool virt) {
             continue;
         }
 
-        if (virt && !(vifctrl.hcr.bank(cpu) & group_mask)) {
+        if (virt && !(vifctrl.hcr.bank(cpu) & bit(0))) {
             vcpuif.hppir.bank(cpu) = SPURIOUS_IRQ;
             virq_out[cpu] = false;
             vfiq_out[cpu] = false;
@@ -1539,7 +1534,7 @@ void gic400::update(bool virt) {
 
         bool cpu_irq = false;
         bool cpu_fiq = false;
-        size_t hppir = irq;
+        size_t hppir = next_irq ? irq : SPURIOUS_IRQ;
         if (next_irq) {
             u32 ctlr = virt ? vcpuif.ctlr.bank(cpu) : cpuif.ctlr.bank(cpu);
             if (next_grp0 && (GICC_CTLR_FIQ_ENABLE & ctlr)) {
