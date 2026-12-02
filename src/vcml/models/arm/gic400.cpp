@@ -718,6 +718,7 @@ void gic400::cpuif::write_pmr(u32 val) {
     }
 
     pmr = val & P_MASK;
+    m_parent->update();
 }
 
 u32 gic400::cpuif::read_bpr() {
@@ -756,6 +757,9 @@ u32 gic400::cpuif::read_iar(bool debug) {
     log_debug("(%s) cpu %zu acknowledges irq %zu", reg_nm, cpu, irq);
     if (irq >= RESERVED_IRQ)
         return irq;
+
+    if (prio >= pmr.bank(cpu))
+        return SPURIOUS_IRQ;
 
     cpu_mask_t cpu_mask = m_parent->get_cpu_mask(cpu, irq);
     group_mode group = m_parent->get_irq_group(irq, cpu_mask);
