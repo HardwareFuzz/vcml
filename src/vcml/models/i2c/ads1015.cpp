@@ -162,18 +162,26 @@ double ads1015::read_voltage(int channel) {
     }
 }
 
+static constexpr i16 ads1015_sext12(u16 val) {
+    return (i16)((u16)(val << 4)) >> 4;
+}
+
 void ads1015::sample_data() {
     u16 config = m_regs[CONFIG];
     int channel = get_field<ADS1015_MUX>(config);
     int fsr = ads1015_fsr(config);
     int voltage = read_voltage(channel) * 1000.0; // mV
-    if (voltage > fsr)
+    if (voltage >= fsr)
         voltage = fsr - 1;
     if (voltage < -fsr)
         voltage = -fsr;
 
-    u16 convert = voltage * 2048 / fsr;
-    m_regs[CONVERT] = deposit(m_regs[CONVERT], 4, 12, convert);
+    i16 convert = (i16)(voltage * 2048 / fsr);
+    if (convert > 2047)
+        convert = 2047;
+    if (convert < -2048)
+        convert = -2048;
+    m_regs[CONVERT] = deposit(m_regs[CONVERT], 4, 12, (u16)convert & 0xfff);
 
     int comp_que = ads1015_get_comp_que(m_regs[CONFIG]);
     if (comp_que == 0) {
@@ -181,11 +189,11 @@ void ads1015::sample_data() {
         return;
     }
 
-    u16 thresh_lo = extract(m_regs[THRESH_LO], 4, 12);
-    u16 thresh_hi = extract(m_regs[THRESH_HI], 4, 12);
+    i16 thresh_lo = ads1015_sext12(extract(m_regs[THRESH_LO], 4, 12));
+    i16 thresh_hi = ads1015_sext12(extract(m_regs[THRESH_HI], 4, 12));
 
     if (thresh_lo > thresh_hi) {
-        log_warn("lower threshold (%hu) exceeds upper (%hu)", thresh_lo,
+        log_warn("lower threshold (%hd) exceeds upper (%hd)", thresh_lo,
                  thresh_hi);
     }
 
@@ -255,7 +263,7 @@ void ads1015::update_config() {
 
 void ads1015::post_read() {
     switch (m_reg_ptr) {
-    case CONFIG: {
+    case CONVERT: {
         u16 config = m_regs[CONFIG];
         if (ads1015_get_comp_que(config) && ads1015_alert_latched(config))
             alert = ads1015_alert_inactive(config);
@@ -318,6 +326,8 @@ bool ads1015::cmd_get_voltage(const vector<string>& args, ostream& os) {
 }
 
 bool ads1015::cmd_set_voltage(const vector<string>& args, ostream& os) {
+    if (args.size() < 2)
+        return false;
     string channel = to_lower(args[0]);
     if (channel == "ain0") {
         ain0 = from_string<double>(args[1]);
@@ -369,13 +379,11 @@ ads1015::ads1015(const sc_module_name& nm, u8 addr):
     if (polling) {
         SC_HAS_PROCESS(ads1015);
         SC_THREAD(sample_thread);
-    } else {
-        sample_data();
     }
 
     register_command("get_voltage", 0, this, &ads1015::cmd_get_voltage,
                      "returns the voltage on a given channel");
-    register_command("set_voltage", 1, this, &ads1015::cmd_set_voltage,
+    register_command("set_voltage", 2, this, &ads1015::cmd_set_voltage,
                      "sets the voltage on a given channel");
 }
 
@@ -391,6 +399,8 @@ void ads1015::before_end_of_elaboration() {
 void ads1015::start_of_simulation() {
     u16 config = m_regs[CONFIG];
     alert = ads1015_alert_inactive(config);
+    if (!polling)
+        sample_data();
 }
 
 void ads1015::session_resume() {
@@ -435,13 +445,16 @@ i2c_response ads1015::i2c_write(const i2c_target_socket& socket, u8 data) {
         m_state = MSB;
         return I2C_ACK;
     case MSB:
-        m_regs[m_reg_ptr] = deposit(m_regs[m_reg_ptr], 8, 8, data);
+        if (m_reg_ptr != CONVERT)
+            m_regs[m_reg_ptr] = deposit(m_regs[m_reg_ptr], 8, 8, data);
         m_state = LSB;
         return I2C_ACK;
     case LSB:
-        m_regs[m_reg_ptr] = deposit(m_regs[m_reg_ptr], 0, 8, data);
+        if (m_reg_ptr != CONVERT) {
+            m_regs[m_reg_ptr] = deposit(m_regs[m_reg_ptr], 0, 8, data);
+            post_write();
+        }
         m_state = MSB;
-        post_write();
         return I2C_ACK;
     default:
         return I2C_NACK;
