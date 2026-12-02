@@ -42,9 +42,11 @@ void uart::calibrate() {
     if (m_divisor == 0) {
         log_warn("zero baud divisor specified, reverting to default");
         m_divisor = clock_hz() / (16 * DEFAULT_BAUD);
+        if (m_divisor == 0)
+            m_divisor = 1;
     }
 
-    baud_t baud = clock_hz() / (m_divisor * 16);
+    baud_t baud = clock_hz() / ((hz_t)m_divisor * 16);
     log_debug("setup divisor %hu (%zu baud)", m_divisor, baud);
     serial_tx.set_baud(baud);
     serial_tx.set_data_width(uart8250_data_bits(lcr));
@@ -242,7 +244,7 @@ uart::uart(const sc_module_name& nm, size_t reg_sz, size_t rx_size,
     thr.on_read(&uart::read_rbr);
     thr.on_write(&uart::write_thr);
 
-    thr.sync_always();
+    ier.sync_always();
     ier.allow_read_write();
     ier.on_read(&uart::read_ier);
     ier.on_write(&uart::write_ier);
@@ -278,8 +280,15 @@ uart::~uart() {
 
 void uart::reset() {
     peripheral::reset();
+    while (!m_rx_fifo.empty())
+        m_rx_fifo.pop();
+    while (!m_tx_fifo.empty())
+        m_tx_fifo.pop();
     m_divisor = clock_hz() / (16 * DEFAULT_BAUD);
+    if (m_divisor == 0)
+        m_divisor = 1;
     calibrate();
+    update();
 }
 
 VCML_EXPORT_MODEL(vcml::serial::uart8250, name, args) {
