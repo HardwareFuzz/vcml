@@ -14,7 +14,7 @@ namespace vcml {
 namespace spi {
 
 void ocspi::write_txdata(u8 val) {
-    txdata = rxdata.get();
+    txdata = val;
 
     status &= ~STATUS_TXR;
     status &= ~STATUS_TXE;
@@ -132,6 +132,9 @@ ocspi::~ocspi() {
 
 void ocspi::reset() {
     peripheral::reset();
+    m_txe_en = false;
+    m_txr_en = false;
+    irq = false;
 }
 
 VCML_EXPORT_MODEL(vcml::spi::ocspi, name, args) {
