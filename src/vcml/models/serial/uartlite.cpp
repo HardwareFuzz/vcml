@@ -38,10 +38,11 @@ void uartlite::tx_thread() {
             wait(m_txev);
 
         while (!m_tx_fifo.empty()) {
-            serial_tx.send(m_tx_fifo.front());
+            u8 ch = m_tx_fifo.front();
+            m_tx_fifo.pop();
+            serial_tx.send(ch);
             if (!untimed)
                 wait(serial_tx.cycle());
-            m_tx_fifo.pop();
         }
 
         if (status & STATUS_INTR_ENABLED)
@@ -175,6 +176,8 @@ void uartlite::reset() {
     peripheral::reset();
     flush_fifo(m_rx_fifo);
     flush_fifo(m_tx_fifo);
+    m_txev.cancel();
+    irq = false;
 }
 
 VCML_EXPORT_MODEL(vcml::serial::uartlite, name, args) {
