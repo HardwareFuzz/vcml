@@ -15,10 +15,10 @@ namespace spi {
 
 static constexpr i16 mcp3208_convert(double vref, double v1, double v2) {
     double delta = v1 - v2;
-    if (delta > vref)
-        return 4095;
-    if (delta < 0.0)
+    if (delta <= 0.0)
         return 0;
+    if (vref <= 0.0 || delta >= vref)
+        return 4095;
     return 4095.0 * delta / vref;
 }
 
@@ -114,8 +114,8 @@ void mcp3208::gpio_transport(const gpio_target_socket& socket,
 void mcp3208::spi_transport(const spi_target_socket& socket,
                             spi_payload& spi) {
     if (spi_cs == csmode) {
-        u8 input = spi.mosi & spi.mask;
-        u8 output = 0;
+        u32 input = spi.mosi & spi.mask;
+        u32 output = 0;
 
         for (int i = 31; i >= 0; i--) {
             u32 mask = 1u << i;
@@ -249,6 +249,7 @@ mcp3208::mcp3208(const sc_module_name& nm):
     module(nm),
     spi_host(),
     gpio_host(),
+    m_single(false),
     m_bitidx(),
     m_chanid(),
     m_buffer(),
