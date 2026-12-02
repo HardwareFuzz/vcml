@@ -156,7 +156,7 @@ u32 aplic::read_setie(size_t idx) {
 }
 
 u32 aplic::read_genmsi() {
-    if (domaincfg & DOMAINCFG_DM)
+    if (!is_msi())
         return 0;
     return genmsi;
 }
@@ -169,7 +169,7 @@ u32 aplic::read_topi(size_t idx) {
     for (irqinfo& irq : m_irqs) {
         u32 hart = get_field<TARGETCFG_HART>(irq.targetcfg);
         u32 prio = get_field<TARGETCFG_PRIO>(irq.targetcfg);
-        if (irq.enabled && irq.pending && hart == idx && prio <= best_prio &&
+        if (irq.enabled && irq.pending && hart == idx && prio < best_prio &&
             (threshold == 0 || prio < threshold)) {
             best_irq = irq.idx;
             best_prio = prio;
@@ -239,10 +239,10 @@ void aplic::write_targetcfg(u32 val, size_t idx) {
 
     if (irq->sourcecfg & SOURCECFG_D)
         irq->targetcfg = 0;
-    else if (domaincfg & DOMAINCFG_DM)
-        irq->targetcfg = val & TARGETCFG_DM_MASK;
-    else
+    else if (is_msi())
         irq->targetcfg = val & TARGETCFG_MSI_MASK;
+    else
+        irq->targetcfg = val & TARGETCFG_DM_MASK;
 
     update(irq);
 }
@@ -271,7 +271,7 @@ void aplic::write_setip(u32 val, size_t idx) {
     size_t base = idx * 32;
     for (size_t i = 0; i < 32; i++, base++) {
         if ((base > 0) && (val & bit(i)))
-            set_pending(m_irqs + base, true);
+            set_pending(m_irqs + base - 1, true);
     }
 }
 
@@ -288,7 +288,7 @@ void aplic::write_clrip(u32 val, size_t idx) {
     size_t base = idx * 32;
     for (size_t i = 0; i < 32; i++, base++) {
         if ((base > 0) && (val & bit(i)))
-            set_pending(m_irqs + base, false);
+            set_pending(m_irqs + base - 1, false);
     }
 }
 
@@ -386,7 +386,7 @@ void aplic::write_ithreshold(u32 val, size_t idx) {
 }
 
 void aplic::notify(size_t idx, bool level) {
-    VCML_ERROR_ON(idx == 0 || idx >= NIRQ, "invalid irq: %zu", idx);
+    VCML_ERROR_ON(idx == 0 || idx > NIRQ, "invalid irq: %zu", idx);
 
     irqinfo* irq = m_irqs + idx - 1;
     irq->state = level;
