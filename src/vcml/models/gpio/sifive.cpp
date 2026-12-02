@@ -71,6 +71,7 @@ void sifive::update() {
                 high_ip |= mask;
             if (!curr_val)
                 low_ip |= mask;
+            m_gpios[i].prev_val = curr_val;
         }
     }
 
@@ -269,11 +270,17 @@ void sifive::reset() {
         info.curr_val = false;
         info.prev_val = false;
     }
+
+    for (size_t i = 0; i < ngpios; i++) {
+        if (m_gpios[i].is_output)
+            gpio_out[i] = false;
+    }
+
+    update_irq();
 }
 
 void sifive::gpio_notify(const gpio_target_socket& socket) {
     size_t i = gpio_in.index_of(socket);
-    m_gpios[i].prev_val = m_gpios[i].curr_val;
     m_gpios[i].curr_val = socket.read();
     update();
 }
