@@ -27,7 +27,9 @@ enum cntx_ctl_bits : u32 {
 
 constexpr u32 cnttidr_default(size_t num_timers) {
     u32 cnttidr = 0;
-    for (size_t i = 0; i < arch_timer::MAX_FRAMES; i++)
+    size_t count = num_timers < arch_timer::MAX_FRAMES ? num_timers
+                                                       : arch_timer::MAX_FRAMES;
+    for (size_t i = 0; i < count; i++)
         cnttidr |= (CNTTIDR_PRESENT | CNTTIDR_VIRTUAL) << (4 * i);
     return cnttidr;
 }
@@ -39,7 +41,7 @@ u32 arch_timer::cntframe::read_cntp_tval() {
     u64 cnt = m_parent.get_phys_counter();
     u64 cmp = cntp_cval;
 
-    return cnt <= cmp ? cmp - cnt : 0;
+    return static_cast<u32>(cmp - cnt);
 }
 
 u32 arch_timer::cntframe::read_cntv_tval() {
@@ -49,7 +51,7 @@ u32 arch_timer::cntframe::read_cntv_tval() {
     u64 cnt = m_parent.get_virt_counter(m_idx);
     u64 cmp = cntv_cval;
 
-    return cnt <= cmp ? cmp - cnt : 0;
+    return static_cast<u32>(cmp - cnt);
 }
 
 void arch_timer::cntframe::write_cntp_cval(u64 val) {
@@ -59,7 +61,8 @@ void arch_timer::cntframe::write_cntp_cval(u64 val) {
 
 void arch_timer::cntframe::write_cntp_tval(u32 val) {
     cntp_tval = val;
-    cntp_cval = m_parent.get_phys_counter() + val;
+    cntp_cval = m_parent.get_phys_counter() +
+                static_cast<u64>(static_cast<i64>(static_cast<i32>(val)));
     update();
 }
 
@@ -75,7 +78,8 @@ void arch_timer::cntframe::write_cntv_cval(u64 val) {
 
 void arch_timer::cntframe::write_cntv_tval(u32 val) {
     cntv_tval = val;
-    cntv_cval = m_parent.get_virt_counter(m_idx) + val;
+    cntv_cval = m_parent.get_virt_counter(m_idx) +
+                static_cast<u64>(static_cast<i64>(static_cast<i32>(val)));
     update();
 }
 
@@ -151,25 +155,45 @@ arch_timer::cntframe::cntframe(const sc_module_name& nm, arch_timer& parent,
     sensitive << m_trigger;
 }
 
+void arch_timer::cntframe::reset() {
+    peripheral::reset();
+    m_trigger.cancel();
+    irq_phys = false;
+    irq_virt = false;
+}
+
 void arch_timer::cntframe::update() {
+    m_trigger.cancel();
+
     cntp_ctl &= ~CNTX_CTL_ISTATUS;
     cntv_ctl &= ~CNTX_CTL_ISTATUS;
 
     u64 pct = m_parent.get_phys_counter();
     u64 vct = m_parent.get_virt_counter(m_idx);
 
+    sc_time cyc = clock_cycle();
+    u64 max_cycles = 0;
+    if (cyc > SC_ZERO_TIME && sc_time_stamp() < sc_core::sc_max_time())
+        max_cycles = (sc_core::sc_max_time() - sc_time_stamp()).value() / cyc.value();
+
     if (cntp_ctl & CNTX_CTL_ENABLE) {
         if (pct >= cntp_cval)
             cntp_ctl |= CNTX_CTL_ISTATUS;
-        else
-            m_trigger.notify(clock_cycles(cntp_cval - pct));
+        else if (max_cycles > 0) {
+            u64 delta = cntp_cval - pct;
+            if (delta <= max_cycles)
+                m_trigger.notify(clock_cycles(delta));
+        }
     }
 
     if (cntv_ctl & CNTX_CTL_ENABLE) {
         if (vct >= cntv_cval)
             cntv_ctl |= CNTX_CTL_ISTATUS;
-        else
-            m_trigger.notify(clock_cycles(cntv_cval - vct));
+        else if (max_cycles > 0) {
+            u64 delta = cntv_cval - vct;
+            if (delta <= max_cycles)
+                m_trigger.notify(clock_cycles(delta));
+        }
     }
 
     irq_phys = (cntp_ctl & CNTX_CTL_ISTATUS) && !(cntp_ctl & CNTX_CTL_IMASK);
@@ -177,7 +201,10 @@ void arch_timer::cntframe::update() {
 }
 
 u64 arch_timer::get_phys_counter() {
-    return sc_time_stamp().to_seconds() * clk;
+    sc_time cyc = clock_cycle();
+    if (cyc == SC_ZERO_TIME)
+        return 0;
+    return sc_time_stamp().value() / cyc.value();
 }
 
 u64 arch_timer::get_virt_counter(size_t idx) {

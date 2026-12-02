@@ -74,6 +74,8 @@ public:
         virtual ~cntframe() = default;
         VCML_KIND(arm::arch_timer::cntframe);
 
+        virtual void reset() override;
+
         void update();
     };
 
