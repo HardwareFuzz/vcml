@@ -70,6 +70,7 @@ void lm75::poll_temp() {
 
 void lm75::irq_update() {
     if (config & CFG_SHUTDOWN) {
+        m_evt = false;
         alarm = false;
         return;
     }
@@ -84,6 +85,7 @@ void lm75::irq_update() {
             alarm = true;
         }
     } else { // comparator mode
+        m_evt = false;
         if (t > from_temp9(high))
             alarm = true;
         if (t < from_temp9(hyst))
@@ -175,9 +177,16 @@ lm75::lm75(const sc_module_name& nm, u8 address):
 
 void lm75::reset() {
     m_len = 0;
+    m_evt = false;
 
     m_buf[0] = 0xff;
     m_buf[1] = 0xff;
+
+    pointer = 0;
+    config = 0;
+    high = to_temp9(80.0);
+    hyst = to_temp9(75.0);
+    alarm = false;
 }
 
 i2c_response lm75::i2c_start(const i2c_target_socket& socket,
@@ -210,7 +219,10 @@ i2c_response lm75::i2c_write(const i2c_target_socket& socket, u8 data) {
         pointer = data;
     } else if (m_len <= sizeof(m_buf)) {
         m_buf[m_len - 1] = data;
-        save_buffer();
+        u8 reg = pointer & 3;
+        if ((reg == REG_CONF && m_len == 1) ||
+            ((reg == REG_HIGH || reg == REG_HYST) && m_len == sizeof(m_buf)))
+            save_buffer();
     }
 
     if (m_len <= sizeof(m_buf))
