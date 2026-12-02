@@ -49,14 +49,14 @@ bool pl061::cmd_status(const vector<string>& args, ostream& os) {
 
 bool pl061::cmd_set(const vector<string>& args, ostream& os) {
     size_t idx = from_string<size_t>(args[0]);
-    if (!gpio_out.exists(idx)) {
+    if (idx >= 8 || !gpio_out.exists(idx)) {
         os << "GPIO" << idx << " is not an output";
         return false;
     }
 
     u8 mask = 1u << idx;
     m_status |= mask;
-    update(true);
+    update(false);
 
     os << "GPIO" << idx << " set";
     return true;
@@ -64,14 +64,14 @@ bool pl061::cmd_set(const vector<string>& args, ostream& os) {
 
 bool pl061::cmd_clear(const vector<string>& args, ostream& os) {
     size_t idx = from_string<size_t>(args[0]);
-    if (!gpio_out.exists(idx)) {
+    if (idx >= 8 || !gpio_out.exists(idx)) {
         os << "GPIO" << idx << " is not an output";
         return false;
     }
 
     u8 mask = 1u << idx;
     m_status &= ~mask;
-    update(true);
+    update(false);
 
     os << "GPIO" << idx << " cleared";
     return true;
@@ -79,6 +79,15 @@ bool pl061::cmd_clear(const vector<string>& args, ostream& os) {
 
 void pl061::write_dir(u8 val, bool debug) {
     dir = val;
+    for (int i = 0; i < 8; i++) {
+        u8 mask = 1u << i;
+        if (!(dir & mask) && gpio_in.exists(i)) {
+            if (gpio_in[i].read())
+                m_status |= mask;
+            else
+                m_status &= ~mask;
+        }
+    }
     update(debug);
 }
 
@@ -193,8 +202,18 @@ tlm_response_status pl061::read(const range& addr, void* data,
     if (addr.end > 0x3ff)
         return peripheral::read(addr, data, sbi);
 
-    u32 mask = extract(addr.start, 2, 8);
-    mwr::write_once<u8>(data, m_status & mask);
+    u8 val = m_status & extract(addr.start, 2, 8);
+    size_t len = addr.length();
+    if (len == 1)
+        mwr::write_once<u8>(data, val);
+    else if (len == 2)
+        mwr::write_once<u16>(data, val);
+    else if (len == 4)
+        mwr::write_once<u32>(data, val);
+    else if (len > 0) {
+        std::memset(data, 0, len);
+        mwr::write_once<u8>(data, val);
+    }
     return TLM_OK_RESPONSE;
 }
 
@@ -218,6 +237,20 @@ void pl061::gpio_notify(const gpio_target_socket& socket) {
     u8 val = socket.read() ? 1 << idx : 0;
     m_status = (m_status & ~mask) | (val & mask);
     update(false);
+}
+
+void pl061::reset() {
+    peripheral::reset();
+
+    m_status = 0;
+    for (int i = 0; i < 8; i++) {
+        if (gpio_in.exists(i) && gpio_in[i].read())
+            m_status |= (1u << i);
+        if (gpio_out.exists(i))
+            gpio_out[i] = false;
+    }
+    m_prev = m_status;
+    intr = false;
 }
 
 void pl061::end_of_elaboration() {

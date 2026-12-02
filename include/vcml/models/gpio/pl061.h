@@ -64,6 +64,8 @@ public:
     virtual ~pl061() = default;
     VCML_KIND(gpio::pl061);
 
+    virtual void reset() override;
+
 protected:
     virtual tlm_response_status read(const range& addr, void* data,
                                      const tlm_sbi& sbi) override;
