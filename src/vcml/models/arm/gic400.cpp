@@ -109,12 +109,13 @@ void gic400::distif::write_ctlr(u32 val) {
 }
 
 using GICD_TYPER_IT_LINES_NUMBER = field<0, 5, u32>;
-using GICD_TYPER_CPU_NUMBER = field<0, 5, u32>;
+using GICD_TYPER_CPU_NUMBER = field<5, 3, u32>;
 using GICD_TYPER_CPU_SECURITY_EXTN = field<10, 1, u32>;
 
 u32 gic400::distif::read_typer() {
     u32 itlines = ((m_parent->get_irq_num() + 31) / 32 - 1) & 0x1f;
-    u32 cpu_num = (m_parent->get_cpu_num() - 1) & 0x3;
+    size_t ncpus = m_parent->get_cpu_num();
+    u32 cpu_num = ncpus > 0 ? std::min<size_t>(ncpus - 1, 7) : 0;
     return GICD_TYPER_CPU_SECURITY_EXTN::set(m_parent->secure ? 1 : 0) |
            GICD_TYPER_CPU_NUMBER::set(cpu_num) |
            GICD_TYPER_IT_LINES_NUMBER::set(itlines);
