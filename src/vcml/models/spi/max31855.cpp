@@ -14,7 +14,7 @@ namespace vcml {
 namespace spi {
 
 static u16 to_fp_14_2(double t) {
-    if (t > 2047.5)
+    if (t >= 2047.75)
         return 0x1fff;
     if (t < -2048.0)
         return 0x2000;
@@ -84,8 +84,8 @@ void max31855::bind(gpio_initiator_socket& s, bool cs_active_high) {
 max31855::max31855(const sc_module_name& nm):
     component(nm),
     spi_host(),
-    m_fp_temp_thermocouple(25.0),
-    m_fp_temp_internal(10.0),
+    m_fp_temp_thermocouple(to_fp_14_2(25.0)),
+    m_fp_temp_internal(to_fp_12_4(10.0)),
     m_cs_mode(true),
     m_state(BYTE0),
     temp_thermocouple("temp_thermocouple", 25),
@@ -102,6 +102,12 @@ max31855::max31855(const sc_module_name& nm):
 
 max31855::~max31855() {
     // nothing to do
+}
+
+void max31855::reset() {
+    component::reset();
+    m_state = BYTE0;
+    sample_temps();
 }
 
 VCML_EXPORT_MODEL(vcml::spi::max31855, name, args) {

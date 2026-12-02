@@ -58,6 +58,8 @@ public:
     virtual ~max31855();
     VCML_KIND(spi::max31855);
 
+    virtual void reset() override;
+
     virtual void gpio_notify(const gpio_target_socket& socket) override;
 
     virtual void spi_transport(const spi_target_socket& socket,
