@@ -1606,12 +1606,16 @@ void gic400::end_of_elaboration() {
     for (auto& [spi, port] : spi_in) {
         size_t irq = spi + NPRV;
 
-        if (irq >= NIRQ)
+        if (irq >= RESERVED_IRQ)
             VCML_ERROR("too many interrupts (%zu)", irq);
 
         if (irq >= m_irq_num)
             m_irq_num = irq + 1;
     }
+
+    // Align m_irq_num to the 32-interrupt granularity advertised by
+    // GICD_TYPER.ITLinesNumber, capped at RESERVED_IRQ (1020 = NPRV + NSPI).
+    m_irq_num = min<size_t>(((m_irq_num + 31) / 32) * 32, RESERVED_IRQ);
 
     log_debug("found %d cpus with %zu irqs in total", m_cpu_num, m_irq_num);
 }
