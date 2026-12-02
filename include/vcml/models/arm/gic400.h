@@ -326,8 +326,12 @@ public:
         void set_lr_hw(size_t lr, size_t cpu, bool p);
         bool is_lr_hw(size_t lr, size_t cpu);
         u8 get_lr(size_t irq, size_t cpu);
+        int find_highest_pend_lr(size_t cpu) const;
+        int find_active_lr(size_t cpu, u16 vid, u8 cpuid) const;
         void set_lr_prio(size_t lr, size_t cpu, u32 prio);
+        u8 get_lr_prio(size_t lr, size_t cpu) const;
         void set_lr_vid(size_t lr, size_t cpu, u16 virt_id);
+        u16 get_lr_vid(size_t lr, size_t cpu) const;
         void set_lr_physid(size_t lr, size_t cpu, u16 phys_id);
         u16 get_lr_physid(size_t lr, size_t cpu);
         group_mode get_lr_group(size_t lr, size_t cpu);
@@ -590,8 +594,16 @@ inline void gic400::vifctrl::set_lr_prio(size_t lr, size_t cpu, u32 prio) {
     m_lr_state[cpu][lr].prio = prio;
 }
 
+inline u8 gic400::vifctrl::get_lr_prio(size_t lr, size_t cpu) const {
+    return m_lr_state[cpu][lr].prio;
+}
+
 inline void gic400::vifctrl::set_lr_vid(size_t lr, size_t cpu, u16 virt_id) {
     m_lr_state[cpu][lr].virtual_id = virt_id;
+}
+
+inline u16 gic400::vifctrl::get_lr_vid(size_t lr, size_t cpu) const {
+    return m_lr_state[cpu][lr].virtual_id;
 }
 
 inline void gic400::vifctrl::set_lr_physid(size_t lr, size_t cpu,
