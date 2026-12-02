@@ -108,6 +108,7 @@ private:
 
     virtual void end_of_elaboration() override;
 
+    u32 read_device_feature();
     void write_device_feature_sel(u32 val);
     void write_driver_feature(u32 val);
     void write_device_status(u8 val);
@@ -189,7 +190,7 @@ public:
     void virtio_declare_notify_cap(u8 bar, u32 off, u32 len, u32 mult);
     void virtio_declare_isr_cap(u8 bar, u32 offset, u32 length);
     void virtio_declare_device_cap(u8 bar, u32 offset, u32 length);
-    void virtio_declare_shm_cap(u8 bar, u32 offset, u32 length, u32 shmid);
+    void virtio_declare_shm_cap(u8 bar, u64 offset, u64 length, u32 shmid);
 
     bool has_feature(u64 feature) const;
     bool device_ready() const;

@@ -77,6 +77,12 @@ void pci::enable_virtqueue(u32 vqid) {
     }
 
     virtio_queue_desc& qd = it->second;
+    if (qd.size == 0) {
+        log_warn("virtqueue %u size cannot be 0", qd.id);
+        device_status = VIRTIO_STATUS_DEVICE_NEEDS_RESET;
+        return;
+    }
+
     qd.has_event_idx = has_feature(VIRTIO_F_RING_EVENT_IDX);
     virtio_dmifn dmifn = [this](u64 addr, u64 len, vcml_access rw) -> u8* {
         return (u8*)pci_in->pci_dma_ptr(rw, addr, len);
@@ -86,14 +92,18 @@ void pci::enable_virtqueue(u32 vqid) {
 
     virtqueue* q;
     if (has_feature(VIRTIO_F_RING_PACKED))
-        q = m_queues[vqid] = new packed_virtqueue(qd, dmifn, virtio_out);
+        q = new packed_virtqueue(qd, dmifn, virtio_out);
     else
-        q = m_queues[vqid] = new split_virtqueue(qd, dmifn, virtio_out);
+        q = new split_virtqueue(qd, dmifn, virtio_out);
 
     if (!q->validate()) {
         log_warn("failed to enable virtqueue %u", vqid);
+        delete q;
         device_status = VIRTIO_STATUS_DEVICE_NEEDS_RESET;
+        return;
     }
+
+    m_queues[vqid] = q;
 }
 
 void pci::disable_virtqueue(u32 vqid) {
@@ -147,6 +157,17 @@ void pci::cleanup_virtqueues() {
 }
 
 void pci::reset_device() {
+    if (msix_enabled() || msi_enabled()) {
+        if (msix_config != VIRTIO_NO_VECTOR)
+            pci_interrupt(false, msix_config);
+        for (auto& it : m_queues) {
+            if (it.second->vector != VIRTIO_NO_VECTOR)
+                pci_interrupt(false, it.second->vector);
+        }
+    } else {
+        pci_interrupt(false);
+    }
+
     cleanup_virtqueues();
 
     for (auto& [vqid, desc] : m_device_desc.virtqueues) {
@@ -159,6 +180,9 @@ void pci::reset_device() {
     }
 
     m_drv_features = 0;
+    msix_config = VIRTIO_NO_VECTOR;
+    config_gen = 0;
+    irq_status = 0;
     device_status = 0;
     virtio_out->reset();
 }
@@ -195,9 +219,11 @@ bool pci::put(u32 vqid, vq_message& msg) {
     bool result = q->put(msg);
     bool irqen = true;
     if (msix_enabled() || msi_enabled())
-        irqen = q->vector != VIRTIO_NO_VECTOR;
+        irqen = q->vector != VIRTIO_NO_VECTOR &&
+                (!msix_enabled() || q->vector < msix_vectors);
     if (irqen && result && q->notify) {
-        irq_status |= VIRTIO_IRQSTATUS_VQUEUE;
+        if (!msix_enabled() && !msi_enabled())
+            irq_status |= VIRTIO_IRQSTATUS_VQUEUE;
         pci_interrupt(true, q->vector);
     }
 
@@ -210,8 +236,15 @@ bool pci::notify() {
         return false;
     }
 
-    irq_status |= VIRTIO_IRQSTATUS_CONFIG;
-    pci_interrupt(true, msix_config);
+    bool irqen = true;
+    if (msix_enabled() || msi_enabled())
+        irqen = msix_config != VIRTIO_NO_VECTOR &&
+                (!msix_enabled() || msix_config < msix_vectors);
+    if (irqen) {
+        if (!msix_enabled() && !msi_enabled())
+            irq_status |= VIRTIO_IRQSTATUS_CONFIG;
+        pci_interrupt(true, msix_config);
+    }
     return true;
 }
 
@@ -325,10 +358,14 @@ void pci::end_of_elaboration() {
     num_queues = m_device_desc.virtqueues.size();
 }
 
+u32 pci::read_device_feature() {
+    unsigned int shift = device_feature_sel ? 32 : 0;
+    return (u32)(m_dev_features >> shift);
+}
+
 void pci::write_device_feature_sel(u32 val) {
-    unsigned int shift = val ? 32 : 0;
-    device_feature = (u32)(m_dev_features >> shift);
     device_feature_sel = val ? 1 : 0;
+    device_feature = read_device_feature();
 }
 
 void pci::write_driver_feature(u32 val) {
@@ -448,10 +485,17 @@ void pci::write_queue_msix_vector(u16 val) {
 }
 
 void pci::write_queue_enable(u16 val) {
-    if ((queue_enable = val))
+    if (val > 1) {
+        log_warn("illegal queue_enable value %hu", val);
+        return;
+    }
+
+    if (val)
         enable_virtqueue(queue_sel);
     else
         disable_virtqueue(queue_sel);
+
+    queue_enable = m_queues.count(queue_sel) > 0 ? 1 : 0;
 }
 
 void pci::write_queue_notify_off(u16 val) {
@@ -496,8 +540,10 @@ void pci::write_queue_device(u64 val) {
 }
 
 void pci::write_queue_reset(u16 val) {
-    if (!has_feature(VIRTIO_F_RING_RESET))
+    if (!has_feature(VIRTIO_F_RING_RESET)) {
         log_warn("attempt to reset virtqueue without VIRTIO_F_RING_RESET");
+        return;
+    }
 
     if (val == 1) {
         queue_reset = 1;
@@ -535,15 +581,17 @@ u32 pci::read_irq_status() {
     u32 val = irq_status;
     irq_status = 0;
 
-    if (val & VIRTIO_IRQSTATUS_CONFIG)
-        pci_interrupt(false, msix_config);
-    if (val & VIRTIO_IRQSTATUS_VQUEUE) {
-        for (auto it : m_queues) {
-            if (!(msix_enabled() || msi_enabled()) ||
-                it.second->vector != VIRTIO_NO_VECTOR) {
-                pci_interrupt(false, it.second->vector);
+    if (msix_enabled() || msi_enabled()) {
+        if ((val & VIRTIO_IRQSTATUS_CONFIG) && msix_config != VIRTIO_NO_VECTOR)
+            pci_interrupt(false, msix_config);
+        if (val & VIRTIO_IRQSTATUS_VQUEUE) {
+            for (auto it : m_queues) {
+                if (it.second->vector != VIRTIO_NO_VECTOR)
+                    pci_interrupt(false, it.second->vector);
             }
         }
+    } else if (val != 0) {
+        pci_interrupt(false);
     }
 
     return val;
@@ -597,6 +645,7 @@ pci::pci(const sc_module_name& nm):
 
     device_feature.sync_never();
     device_feature.allow_read_only();
+    device_feature.on_read(&pci::read_device_feature);
 
     driver_feature_sel.sync_never();
     driver_feature_sel.allow_read_write();
@@ -750,7 +799,7 @@ void pci::virtio_declare_device_cap(u8 bar, u32 offset, u32 length) {
                                   VIRTIO_PCI_CAP_DEVICE, bar, offset, length);
 }
 
-void pci::virtio_declare_shm_cap(u8 bar, u32 offset, u32 length, u32 shmid) {
+void pci::virtio_declare_shm_cap(u8 bar, u64 offset, u64 length, u32 shmid) {
     auto guard = get_hierarchy_scope();
     VCML_ERROR_ON(bar >= PCI_NUM_BARS, "invalid BAR specified: %hhu", bar);
     auto* cap = new cap_virtio("pci_cap_virtio_shm", VIRTIO_PCI_CAP_SHM_CFG,

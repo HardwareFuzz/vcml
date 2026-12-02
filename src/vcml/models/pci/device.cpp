@@ -79,6 +79,12 @@ cap_msi::cap_msi(const string& nm, u16 control):
 }
 
 void cap_msix::set_masked(unsigned int vector, bool set) {
+    if (vector >= num_vectors) {
+        auto& log = dev->log;
+        log_warn("MSIX vector out of bounds: %u/%zu", vector, num_vectors);
+        return;
+    }
+
     if (set)
         msix_table[vector].ctrl |= PCI_MSIX_MASKED;
     else
@@ -477,6 +483,12 @@ void device::msix_interrupt(bool state, unsigned int vector) {
     VCML_ERROR_ON(!m_msix, "not capable of sending MSIXs");
     if (!msix_enabled() || !(pci_command & PCI_COMMAND_MMIO))
         return;
+
+    if (vector >= m_msix->num_vectors) {
+        log_warn("MSIX vector out of bounds: %u/%zu", vector,
+                 m_msix->num_vectors);
+        return;
+    }
 
     m_msix->set_pending(vector, state);
 

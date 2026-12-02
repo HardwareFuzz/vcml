@@ -73,10 +73,14 @@ struct cap_msi : capability {
     bool is_vector() const { return *msi_control & PCI_MSI_VECTOR; }
 
     bool is_masked(unsigned int vector) const {
+        if (vector >= 32)
+            return true;
         return msi_mask ? (*msi_mask >> vector) & 1u : false;
     }
 
     bool is_pending(unsigned int vector) const {
+        if (vector >= 32)
+            return false;
         return msi_pending ? (*msi_pending >> vector) & 1u : false;
     }
 
@@ -112,11 +116,15 @@ struct cap_msix : capability {
     bool is_enabled() const { return *msix_control & PCI_MSIX_ENABLE; }
 
     bool is_masked(unsigned int vector) const {
+        if (vector >= num_vectors)
+            return true;
         return (*msix_control & PCI_MSIX_ALL_MASKED) ||
                (msix_table[vector].ctrl & PCI_MSIX_MASKED);
     }
 
     bool is_pending(unsigned int vector) const {
+        if (vector >= num_vectors)
+            return false;
         return (msix_pba[vector / 32] >> (vector % 32)) & 1;
     }
 
