@@ -26,6 +26,7 @@ namespace riscv {
 class clint : public peripheral
 {
 private:
+    u64 m_cycles;
     sc_time m_time_reset;
     sc_event m_trigger;
 
@@ -59,6 +60,10 @@ public:
     VCML_KIND(riscv::clint);
 
     virtual void reset() override;
+
+    using peripheral::handle_clock_update;
+    virtual void handle_clock_update(const clk_desc& oldclk,
+                                     const clk_desc& newclk) override;
 };
 
 } // namespace riscv

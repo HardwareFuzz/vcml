@@ -14,8 +14,11 @@ namespace vcml {
 namespace riscv {
 
 u64 aclint::get_cycles() const {
+    sc_time cycle = clock_cycle();
+    if (cycle == SC_ZERO_TIME)
+        return m_cycles;
     sc_time delta = sc_time_stamp() - m_time_reset;
-    return delta / clock_cycle();
+    return m_cycles + delta.value() / cycle.value();
 }
 
 u64 aclint::read_mtime() {
@@ -71,7 +74,11 @@ void aclint::write_ssip(u32 val, size_t hart) {
 }
 
 void aclint::update_timer() {
+    m_trigger.cancel();
+
+    sc_time cycle = clock_cycle();
     u64 mtime = get_cycles();
+    u64 next_delta = ~0ull;
 
     for (auto& [hart, port] : irq_mtimer) {
         u64 mcomp = mtimecmp.get(hart);
@@ -80,17 +87,25 @@ void aclint::update_timer() {
         if (mtime >= mcomp)
             log_debug("triggering hart %zu timer interrupt", hart);
         else if (mcomp != ~0ull)
-            m_trigger.notify(clock_cycles(mcomp - mtime));
+            next_delta = min(next_delta, mcomp - mtime);
+    }
+
+    if (next_delta != ~0ull && cycle > SC_ZERO_TIME) {
+        sc_time rem = sc_max_time() - sc_time_stamp();
+        u64 max_cycles = rem.value() / cycle.value();
+        if (next_delta <= max_cycles)
+            m_trigger.notify(clock_cycles(next_delta));
     }
 }
 
 aclint::aclint(const sc_module_name& nm):
     peripheral(nm),
+    m_cycles(0),
     m_time_reset(),
     m_trigger("triggerev"),
     comp_base("comp_base", 0x0000),
     time_base("time_base", 0x7ff8),
-    mtimecmp(ACLINT_AS_MTIMER, "mtimecmp", comp_base, 0),
+    mtimecmp(ACLINT_AS_MTIMER, "mtimecmp", comp_base, ~0ull),
     mtime(ACLINT_AS_MTIMER, "mtime", time_base),
     msip(ACLINT_AS_MSWI, "msip", 0x0000, 0),
     ssip(ACLINT_AS_SSWI, "ssip", 0x0000, 0),
@@ -131,6 +146,7 @@ aclint::~aclint() {
 void aclint::reset() {
     peripheral::reset();
 
+    m_cycles = 0;
     m_time_reset = sc_time_stamp();
     m_trigger.cancel();
 
@@ -140,6 +156,18 @@ void aclint::reset() {
         it.second->write(false);
     for (auto& it : irq_sswi)
         it.second->write(false);
+}
+
+void aclint::handle_clock_update(const clk_desc& oldclk,
+                                 const clk_desc& newclk) {
+    if (oldclk.period > SC_ZERO_TIME && sc_time_stamp() > m_time_reset) {
+        sc_time delta = sc_time_stamp() - m_time_reset;
+        m_cycles += delta.value() / oldclk.period.value();
+    }
+    m_time_reset = sc_time_stamp();
+    peripheral::handle_clock_update(clk_get_hz(oldclk), clk_get_hz(newclk));
+    if (sc_core::sc_is_running())
+        update_timer();
 }
 
 VCML_EXPORT_MODEL(vcml::riscv::aclint, name, args) {

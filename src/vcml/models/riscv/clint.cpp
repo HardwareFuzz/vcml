@@ -14,8 +14,11 @@ namespace vcml {
 namespace riscv {
 
 u64 clint::get_cycles() const {
+    sc_time cycle = clock_cycle();
+    if (cycle == SC_ZERO_TIME)
+        return m_cycles;
     sc_time delta = sc_time_stamp() - m_time_reset;
-    return delta / clock_cycle();
+    return m_cycles + delta.value() / cycle.value();
 }
 
 u32 clint::read_msip(size_t hart) {
@@ -51,7 +54,11 @@ u64 clint::read_mtime() {
 }
 
 void clint::update_timer() {
+    m_trigger.cancel();
+
+    sc_time cycle = clock_cycle();
     u64 mtime = get_cycles();
+    u64 next_delta = ~0ull;
 
     for (auto it : irq_timer) {
         auto hart = it.first;
@@ -63,16 +70,24 @@ void clint::update_timer() {
         if (mtime >= mcomp)
             log_debug("triggering hart %zu timer interrupt", it.first);
         else if (mcomp != ~0ull)
-            m_trigger.notify(clock_cycles(mcomp - mtime));
+            next_delta = min(next_delta, mcomp - mtime);
+    }
+
+    if (next_delta != ~0ull && cycle > SC_ZERO_TIME) {
+        sc_time rem = sc_max_time() - sc_time_stamp();
+        u64 max_cycles = rem.value() / cycle.value();
+        if (next_delta <= max_cycles)
+            m_trigger.notify(clock_cycles(next_delta));
     }
 }
 
 clint::clint(const sc_module_name& nm):
     peripheral(nm),
+    m_cycles(0),
     m_time_reset(),
     m_trigger("triggerev"),
     msip("msip", 0x0000, 0),
-    mtimecmp("mtimecmp", 0x4000, 0),
+    mtimecmp("mtimecmp", 0x4000, ~0ull),
     mtime("mtime", 0xbff8, 0),
     irq_sw("irq_sw"),
     irq_timer("irq_timer"),
@@ -103,6 +118,7 @@ clint::~clint() {
 void clint::reset() {
     peripheral::reset();
 
+    m_cycles = 0;
     m_time_reset = sc_time_stamp();
     m_trigger.cancel();
 
@@ -110,6 +126,18 @@ void clint::reset() {
         it.second->write(false);
     for (auto& it : irq_timer)
         it.second->write(false);
+}
+
+void clint::handle_clock_update(const clk_desc& oldclk,
+                                const clk_desc& newclk) {
+    if (oldclk.period > SC_ZERO_TIME && sc_time_stamp() > m_time_reset) {
+        sc_time delta = sc_time_stamp() - m_time_reset;
+        m_cycles += delta.value() / oldclk.period.value();
+    }
+    m_time_reset = sc_time_stamp();
+    peripheral::handle_clock_update(clk_get_hz(oldclk), clk_get_hz(newclk));
+    if (sc_core::sc_is_running())
+        update_timer();
 }
 
 VCML_EXPORT_MODEL(vcml::riscv::clint, name, args) {
