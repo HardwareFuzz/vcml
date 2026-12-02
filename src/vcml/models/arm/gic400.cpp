@@ -835,13 +835,13 @@ void gic400::cpuif::write_eoir(u32 val) {
     if (m_parent->secure && !in_secure_transaction())
         eoi_mode_mask = GICC_CTLR_EOI_MODE_NS;
 
-    // skip interrupt disable?
-    if (ctlr.bank(cpu) & eoi_mode_mask)
-        return;
+    // skip interrupt deactivation when EOImode splits priority drop and DIR
+    if (!(ctlr.bank(cpu) & eoi_mode_mask)) {
+        cpu_mask_t cpu_mask = m_parent->get_cpu_mask(cpu, irq);
+        m_parent->set_irq_active(irq, false, cpu_mask);
+        m_parent->set_irq_signaled(irq, false, cpu_mask);
+    }
 
-    cpu_mask_t cpu_mask = m_parent->get_cpu_mask(cpu, irq);
-    m_parent->set_irq_active(irq, false, cpu_mask);
-    m_parent->set_irq_signaled(irq, false, cpu_mask);
     m_parent->update();
 }
 
