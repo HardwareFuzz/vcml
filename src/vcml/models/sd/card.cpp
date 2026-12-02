@@ -146,11 +146,11 @@ void card::make_r1_spi(sd_command& tx) {
         tx.response[0] |= SPI_ERASE_SEQ_ERROR;
     if (m_status & ADDRESS_ERROR)
         tx.response[0] |= SPI_ADDRESS_ERROR;
-    if (m_status & OUT_OF_RANGE)
+    if (m_status & (OUT_OF_RANGE | BLOCK_LEN_ERROR))
         tx.response[0] |= SPI_PARAMETER_ERROR;
 
-    m_status &= ~(OUT_OF_RANGE | ADDRESS_ERROR | ERASE_SEQ_ERROR |
-                  ERASE_RESET);
+    m_status &= ~(OUT_OF_RANGE | ADDRESS_ERROR | BLOCK_LEN_ERROR |
+                  ERASE_SEQ_ERROR | ERASE_RESET);
 }
 
 void card::make_r2_spi(sd_command& tx) {
@@ -221,16 +221,21 @@ void card::setup_rx(u8* data, size_t len) {
     m_state = RECEIVING;
 }
 
-void card::setup_tx_blk(size_t offset) {
+bool card::setup_tx_blk(size_t offset) {
     size_t blklen = is_sdhc() ? SDHC_BLKLEN : m_blklen;
-    if (offset % blklen) {
-        m_status |= ADDRESS_ERROR;
-        return;
+    if (blklen == 0 || blklen > SDHC_BLKLEN) {
+        m_status |= BLOCK_LEN_ERROR;
+        return false;
     }
 
-    if ((offset + blklen) > disk.capacity()) {
+    if (offset % blklen) {
+        m_status |= ADDRESS_ERROR;
+        return false;
+    }
+
+    if (offset > disk.capacity() || blklen > disk.capacity() - offset) {
         m_status |= OUT_OF_RANGE;
-        return;
+        return false;
     }
 
     m_curoff = offset;
@@ -238,7 +243,7 @@ void card::setup_tx_blk(size_t offset) {
     disk.read(m_buffer, blklen);
 
     if (m_do_crc) {
-        u16 crc = crc16(m_buffer, m_blklen);
+        u16 crc = crc16(m_buffer, blklen);
         m_buffer[blklen + 0] = (u8)(crc >> 8);
         m_buffer[blklen + 1] = (u8)(crc >> 0);
     } else {
@@ -247,23 +252,30 @@ void card::setup_tx_blk(size_t offset) {
     }
 
     setup_tx(m_buffer, blklen + 2);
+    return true;
 }
 
-void card::setup_rx_blk(size_t offset) {
+bool card::setup_rx_blk(size_t offset) {
     size_t blklen = is_sdhc() ? SDHC_BLKLEN : m_blklen;
-    if (offset % blklen) {
-        m_status |= ADDRESS_ERROR;
-        return;
+    if (blklen == 0 || blklen > SDHC_BLKLEN) {
+        m_status |= BLOCK_LEN_ERROR;
+        return false;
     }
 
-    if ((offset + blklen) > disk.capacity()) {
+    if (offset % blklen) {
+        m_status |= ADDRESS_ERROR;
+        return false;
+    }
+
+    if (offset > disk.capacity() || blklen > disk.capacity() - offset) {
         m_status |= OUT_OF_RANGE;
-        return;
+        return false;
     }
 
     m_curoff = offset;
 
     setup_rx(m_buffer, blklen + 2);
+    return true;
 }
 
 void card::init_ocr() {
@@ -583,7 +595,9 @@ sd_status card::do_normal_command(sd_command& tx) {
         /*** class 2 commands (reading) ***/
 
     case 16: // SET_BLOCKLEN (SD/SPI)
-        if (tx.argument != m_blklen) {
+        if (tx.argument == 0 || tx.argument > SDHC_BLKLEN) {
+            m_status |= BLOCK_LEN_ERROR;
+        } else if (tx.argument != m_blklen) {
             m_blklen = tx.argument;
             log_debug("block length changed to %zu bytes", m_blklen);
         }
@@ -592,13 +606,21 @@ sd_status card::do_normal_command(sd_command& tx) {
 
     case 17: // READ_SINGLE_BLOCK (SD/SPI)
         m_numblk = 0;
-        setup_tx_blk(is_sdhc() ? tx.argument * SDHC_BLKLEN : tx.argument);
+        if (!setup_tx_blk(is_sdhc() ? (size_t)tx.argument * SDHC_BLKLEN
+                                    : (size_t)tx.argument)) {
+            make_r1(tx);
+            return m_spi ? SD_OK_TX_RDY : SD_OK;
+        }
         make_r1(tx);
         return SD_OK_TX_RDY;
 
     case 18: // READ_MULTIPLE_BLOCK (SD/SPI)
         m_numblk = 0;
-        setup_tx_blk(is_sdhc() ? tx.argument * SDHC_BLKLEN : tx.argument);
+        if (!setup_tx_blk(is_sdhc() ? (size_t)tx.argument * SDHC_BLKLEN
+                                    : (size_t)tx.argument)) {
+            make_r1(tx);
+            return m_spi ? SD_OK_TX_RDY : SD_OK;
+        }
         make_r1(tx);
         return SD_OK_TX_RDY;
 
@@ -621,14 +643,22 @@ sd_status card::do_normal_command(sd_command& tx) {
 
     case 24: // WRITE_BLOCK (SD/SPI)
         m_numblk = 0;
-        setup_rx_blk(is_sdhc() ? tx.argument * SDHC_BLKLEN : tx.argument);
+        if (!setup_rx_blk(is_sdhc() ? (size_t)tx.argument * SDHC_BLKLEN
+                                    : (size_t)tx.argument)) {
+            make_r1(tx);
+            return m_spi ? SD_OK_RX_RDY : SD_OK;
+        }
         m_status |= READY_FOR_DATA;
         make_r1(tx);
         return SD_OK_RX_RDY;
 
     case 25: // WRITE_MULTIPLE_BLOCK (SD/SPI)
         m_numblk = 0;
-        setup_rx_blk(is_sdhc() ? tx.argument * SDHC_BLKLEN : tx.argument);
+        if (!setup_rx_blk(is_sdhc() ? (size_t)tx.argument * SDHC_BLKLEN
+                                    : (size_t)tx.argument)) {
+            make_r1(tx);
+            return m_spi ? SD_OK_RX_RDY : SD_OK;
+        }
         m_status |= READY_FOR_DATA;
         make_r1(tx);
         return SD_OK_RX_RDY;
@@ -822,7 +852,7 @@ sd_status_tx card::do_data_read(u8& val) {
 
         size_t blklen = is_sdhc() ? SDHC_BLKLEN : m_blklen;
         size_t offset = m_curoff + blklen;
-        if (offset >= disk.capacity())
+        if (offset > disk.capacity() || blklen > disk.capacity() - offset)
             return SDTX_OK_COMPLETE;
 
         setup_tx_blk(m_curoff + blklen);
@@ -872,7 +902,8 @@ sd_status_rx card::do_data_write(u8 val) {
         return SDRX_OK_COMPLETE;
 
     size_t offset = m_curoff + blklen;
-    if (offset + blklen > disk.capacity()) // reached end of card memory?
+    if (offset > disk.capacity() ||
+        blklen > disk.capacity() - offset) // reached end of card memory?
         return SDRX_OK_COMPLETE;
 
     setup_rx_blk(offset); // continue writing
@@ -921,8 +952,18 @@ card::~card() {
 }
 
 void card::reset() {
+    m_spi = false;
+    m_do_crc = true;
+    m_blklen = SDHC_BLKLEN;
     m_status = 0;
+    m_hvs = 0;
+    m_rca = 0;
     m_state = IDLE;
+    m_bufptr = nullptr;
+    m_bufend = nullptr;
+    m_curcmd = 0;
+    m_curoff = 0;
+    m_numblk = 0;
 
     init_ocr();
     init_cid();

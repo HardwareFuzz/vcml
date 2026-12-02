@@ -76,8 +76,8 @@ private:
     void setup_tx(u8* data, size_t len);
     void setup_rx(u8* data, size_t len);
 
-    void setup_tx_blk(size_t offset);
-    void setup_rx_blk(size_t offset);
+    bool setup_tx_blk(size_t offset);
+    bool setup_rx_blk(size_t offset);
 
     void init_ocr();
     void init_cid();
