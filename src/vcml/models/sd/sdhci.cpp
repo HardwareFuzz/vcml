@@ -117,8 +117,10 @@ void sdhci::set_present_state(unsigned int state) {
 
 void sdhci::transfer_data_from_sd() {
     u16 sd_bufpos = 0;
+    const u16 max_bytes = min<u16>((u16)((block_size & 0x0fff) + 2),
+                                   (u16)sizeof(m_buffer));
 
-    while (sd_bufpos <= ((block_size & 0x0fff) + 2)) {
+    while (sd_bufpos < max_bytes) {
         switch (sd_out.read_data(m_buffer[sd_bufpos++])) {
         case SDTX_OK:
             break;
@@ -131,17 +133,24 @@ void sdhci::transfer_data_from_sd() {
             return;
 
         default:
-            VCML_ERROR("card returned status error");
+            log_warn("card returned read status error");
+            normal_int_stat |= INT_ERROR;
+            error_int_stat |= ERR_DATA_END_BIT;
+            return;
         }
     }
 
-    VCML_ERROR("no SDTX_OK_BLK_DONE or SDTX_OK_COMPLETE received");
+    log_warn("no SDTX_OK_BLK_DONE or SDTX_OK_COMPLETE received");
+    normal_int_stat |= INT_ERROR;
+    error_int_stat |= ERR_DATA_END_BIT;
 }
 
 void sdhci::transfer_data_to_sd() {
     u16 sd_bufpos = 0;
+    const u16 max_bytes = min<u16>((u16)((block_size & 0x0fff) + 2),
+                                   (u16)sizeof(m_buffer));
 
-    while (sd_bufpos <= ((block_size & 0x0fff) + 2)) {
+    while (sd_bufpos < max_bytes) {
         switch (sd_out.write_data(m_buffer[sd_bufpos++])) {
         case SDRX_OK:
             break;
@@ -173,14 +182,14 @@ void sdhci::transfer_data_to_sd() {
 }
 
 void sdhci::transfer_data_from_port() {
-    for (unsigned int i = 0; i < 4; i++)
+    for (unsigned int i = 0; i < 4 && m_bufptr < sizeof(m_buffer); i++)
         m_buffer[m_bufptr++] = (buffer_data_port >> 8 * i) & 0xff;
 }
 
 void sdhci::transfer_data_to_port() {
     buffer_data_port = 0x00000000;
-    for (unsigned int i = 0; i < 4; i++)
-        buffer_data_port |= m_buffer[m_bufptr++] << 8 * i;
+    for (unsigned int i = 0; i < 4 && m_bufptr < sizeof(m_buffer); i++)
+        buffer_data_port |= (u32)m_buffer[m_bufptr++] << 8 * i;
 }
 
 void sdhci::write_cmd(u16 val) {
@@ -263,7 +272,7 @@ u32 sdhci::read_buffer_data_port(bool debug) {
 
     transfer_data_to_port();
 
-    u32 blksz = block_size & 0x0fff;
+    u32 blksz = min<u32>(block_size & 0x0fff, sizeof(m_buffer) - 2);
     if (m_bufptr >= blksz) { // block is completely read
         set_present_state(~BUFFER_READ_ENABLE);
         block_count_16_bit -= 1;
@@ -291,13 +300,13 @@ void sdhci::write_buffer_data_port(u32 val) {
     buffer_data_port = val;
     transfer_data_from_port();
 
-    u32 blksz = block_size & 0x0fff;
+    u32 blksz = min<u32>(block_size & 0x0fff, sizeof(m_buffer) - 2);
     if (m_bufptr >= blksz) { // block is completely written
         set_present_state(~BUFFER_WRITE_ENABLE);
         block_count_16_bit -= 1;
         m_bufptr = 0;
 
-        u16 crc = crc16(m_buffer, (block_size & 0x0fff));
+        u16 crc = crc16(m_buffer, blksz);
         m_buffer[blksz + 0] = (u8)(crc >> 8);
         m_buffer[blksz + 1] = (u8)(crc >> 0);
 
@@ -399,13 +408,16 @@ void sdhci::dma_thread() {
 
 tlm_response_status sdhci::dma_read(u32 boundary) {
     u32 offset = 0;
-    u32 blksz = block_size & 0xfff;
-    tlm_response_status rs;
+    u32 blksz = min<u32>(block_size & 0xfff, sizeof(m_buffer) - 2);
+    tlm_response_status rs = TLM_OK_RESPONSE;
+
+    if (blksz == 0)
+        return rs;
 
     while (true) {
-        if (offset + blksz >= boundary) {
-            // this never happens with Linux...
-            VCML_ERROR("SDMA boundary exceeded, not implemented");
+        if (boundary > 0 && offset + blksz >= boundary) {
+            normal_int_stat |= INT_DMA_INTERRUPT;
+            offset = 0;
         }
 
         rs = out.write(sdma_system_address, m_buffer, blksz);
@@ -427,14 +439,17 @@ tlm_response_status sdhci::dma_read(u32 boundary) {
 
 tlm_response_status sdhci::dma_write(u32 boundary) {
     u32 offset = 0;
-    u32 blksz = block_size & 0xfff;
+    u32 blksz = min<u32>(block_size & 0xfff, sizeof(m_buffer) - 2);
     u16 crc;
-    tlm_response_status rs;
+    tlm_response_status rs = TLM_OK_RESPONSE;
+
+    if (blksz == 0)
+        return rs;
 
     while (true) {
-        if (offset + blksz >= boundary) {
-            // this is never happens with Linux...
-            VCML_ERROR("SDMA boundary exceeded, not implemented");
+        if (boundary > 0 && offset + blksz >= boundary) {
+            normal_int_stat |= INT_DMA_INTERRUPT;
+            offset = 0;
         }
 
         rs = out.read(sdma_system_address, m_buffer, blksz);
