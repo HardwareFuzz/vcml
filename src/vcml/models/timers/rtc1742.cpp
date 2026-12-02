@@ -21,10 +21,11 @@ static u8 bcd2bin(u8 val) {
     return (val >> 4) * 10 + (val & 0xf);
 }
 
-static char* strtime(struct tm* t) {
-    char* str = asctime(t);
-    str[strlen(str) - 1] = '\0';
-    return str;
+static string strtime(const struct tm* t) {
+    if (t == nullptr)
+        return "<invalid>";
+    return mkstr("%04d-%02d-%02d %02d:%02d:%02d", t->tm_year + 1900,
+                 t->tm_mon + 1, t->tm_mday, t->tm_hour, t->tm_min, t->tm_sec);
 }
 
 #if defined(MWR_MSVC)
@@ -40,7 +41,11 @@ void rtc1742::load_time() {
     // Otherwise we just fetch the current real time stamp from host.
     time_t now = sctime ? sysc_timestamp() : real_timestamp();
     struct tm* timeinfo = gmtime(&now);
-    log_debug("loading current time %lu (%s)", now, strtime(timeinfo));
+    if (timeinfo == nullptr) {
+        log_warn("invalid timestamp %lld", (long long)now);
+        return;
+    }
+    log_debug("loading current time %lu (%s)", now, strtime(timeinfo).c_str());
 
     u8 osc = seconds & SECONDS_OSC; /* oscillator stop bit */
     u8 btb = day & DAY_BF;          /* battery indicator */
@@ -49,7 +54,7 @@ void rtc1742::load_time() {
     seconds = (bin2bcd(timeinfo->tm_sec) & 0x7f) | osc;
     minutes = (bin2bcd(timeinfo->tm_min) & 0x7f);
     hour = (bin2bcd(timeinfo->tm_hour) & 0x3f);
-    day = (bin2bcd(timeinfo->tm_wday) & 0x03) | btb | ftb;
+    day = (bin2bcd(timeinfo->tm_wday + 1) & 0x07) | btb | ftb;
     date = (bin2bcd(timeinfo->tm_mday) & 0x3f);
     month = (bin2bcd(timeinfo->tm_mon + 1) & 0x1f);
     year = (bin2bcd(timeinfo->tm_year % 100) & 0xff);
@@ -63,7 +68,8 @@ void rtc1742::save_time() {
     tinfo.tm_sec = bcd2bin(seconds & 0x7f);
     tinfo.tm_min = bcd2bin(minutes & 0x7f);
     tinfo.tm_hour = bcd2bin(hour & 0x3f);
-    tinfo.tm_wday = bcd2bin(day & 0x03);
+    int wday = bcd2bin(day & 0x07);
+    tinfo.tm_wday = (wday >= 1 && wday <= 7) ? (wday - 1) : 0;
     tinfo.tm_mday = bcd2bin(date & 0x3f);
     tinfo.tm_mon = bcd2bin(month & 0x1f) - 1;
     tinfo.tm_year = bcd2bin(year) + bcd2bin(control & 0x3f) * 100 - 1900;
@@ -77,7 +83,7 @@ void rtc1742::save_time() {
     m_sysc_timestamp = sc_time_stamp();
 
     log_debug("saving current time %lu (%s)", m_real_timestamp,
-              strtime(&tinfo));
+              strtime(&tinfo).c_str());
 }
 
 void rtc1742::load_nvram(const string& filename) {
@@ -88,7 +94,10 @@ void rtc1742::load_nvram(const string& filename) {
         return;
     }
 
-    u64 nbytes = file.tellg();
+    std::streampos pos = file.tellg();
+    if (pos < 0)
+        return;
+    u64 nbytes = static_cast<u64>(pos);
     u64 size = m_addr.length();
 
     if (nbytes > size) {
@@ -176,21 +185,23 @@ void rtc1742::write_control(u8 val) {
 rtc1742::rtc1742(const sc_module_name& nm, u32 nvmemsz):
     peripheral(nm),
     m_nvmem(nullptr),
-    m_addr(0, nvmemsz - 9), // need 8 bytes at the end for registers
+    m_addr(0, nvmemsz >= 9 ? nvmemsz - 9 : 0), // need 8 bytes at the end for registers
     m_real_timestamp(time(NULL)),
     m_sysc_timestamp(sc_time_stamp()),
-    control("control", nvmemsz - 8, 0),
-    seconds("seconds", nvmemsz - 7, 0),
-    minutes("minutes", nvmemsz - 6, 0),
-    hour("hour", nvmemsz - 5, 0),
-    day("day", nvmemsz - 4, DAY_BF),
-    date("date", nvmemsz - 3, 0),
-    month("month", nvmemsz - 2, 0),
-    year("year", nvmemsz - 1, 0),
+    control("control", nvmemsz >= 9 ? nvmemsz - 8 : 1, 0),
+    seconds("seconds", nvmemsz >= 9 ? nvmemsz - 7 : 2, 0),
+    minutes("minutes", nvmemsz >= 9 ? nvmemsz - 6 : 3, 0),
+    hour("hour", nvmemsz >= 9 ? nvmemsz - 5 : 4, 0),
+    day("day", nvmemsz >= 9 ? nvmemsz - 4 : 5, DAY_BF),
+    date("date", nvmemsz >= 9 ? nvmemsz - 3 : 6, 0),
+    month("month", nvmemsz >= 9 ? nvmemsz - 2 : 7, 0),
+    year("year", nvmemsz >= 9 ? nvmemsz - 1 : 8, 0),
     in("in"),
     sctime("sctime", true),
     nvmem("nvmem", "") {
-    m_nvmem = new u8[nvmemsz];
+    VCML_REPORT_ON(nvmemsz < 9, "nvmemsz must be at least 9 bytes (got %u)",
+                  nvmemsz);
+    m_nvmem = new u8[nvmemsz]();
     if (!nvmem.get().empty())
         load_nvram(nvmem);
 
