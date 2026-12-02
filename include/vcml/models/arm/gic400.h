@@ -170,6 +170,15 @@ public:
         void write_icactiver_ppi(u32 value);
         void write_icactiver_spi(u32 value, size_t idx);
 
+        u8 read_ipriority(size_t cpu, size_t irq, u8 prio);
+        void write_ipriority(size_t cpu, size_t irq, u8& dst, u8 val);
+        u8 read_ipriority_sgi(size_t idx);
+        void write_ipriority_sgi(u8 val, size_t idx);
+        u8 read_ipriority_ppi(size_t idx);
+        void write_ipriority_ppi(u8 val, size_t idx);
+        u8 read_ipriority_spi(size_t idx);
+        void write_ipriority_spi(u8 val, size_t idx);
+
         u32 read_itargets_ppi(size_t idx);
 
         void write_icfgr(u32 value);

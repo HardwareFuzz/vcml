@@ -354,6 +354,59 @@ void gic400::distif::write_icactiver_spi(u32 val, size_t idx) {
     }
 }
 
+u8 gic400::distif::read_ipriority(size_t cpu, size_t irq, u8 prio) {
+    if (m_parent->secure && !in_secure_transaction()) {
+        cpu_mask_t mask = m_parent->get_cpu_mask(cpu, irq);
+        if (m_parent->get_irq_group(irq, mask) == GRP0)
+            return 0;
+        return static_cast<u8>((prio << 1) & 0xff);
+    }
+
+    return prio;
+}
+
+void gic400::distif::write_ipriority(size_t cpu, size_t irq, u8& dst, u8 val) {
+    if (m_parent->secure && !in_secure_transaction()) {
+        cpu_mask_t mask = m_parent->get_cpu_mask(cpu, irq);
+        if (m_parent->get_irq_group(irq, mask) == GRP0)
+            return;
+        val = static_cast<u8>(0x80 | (val >> 1));
+    }
+
+    dst = val;
+    m_parent->update();
+}
+
+u8 gic400::distif::read_ipriority_sgi(size_t idx) {
+    size_t cpu = get_cpu(*this, "ipriority_sgi");
+    return read_ipriority(cpu, idx, ipriority_sgi.bank(cpu, idx));
+}
+
+void gic400::distif::write_ipriority_sgi(u8 val, size_t idx) {
+    size_t cpu = get_cpu(*this, "ipriority_sgi");
+    write_ipriority(cpu, idx, ipriority_sgi.bank(cpu, idx), val);
+}
+
+u8 gic400::distif::read_ipriority_ppi(size_t idx) {
+    size_t cpu = get_cpu(*this, "ipriority_ppi");
+    return read_ipriority(cpu, NSGI + idx, ipriority_ppi.bank(cpu, idx));
+}
+
+void gic400::distif::write_ipriority_ppi(u8 val, size_t idx) {
+    size_t cpu = get_cpu(*this, "ipriority_ppi");
+    write_ipriority(cpu, NSGI + idx, ipriority_ppi.bank(cpu, idx), val);
+}
+
+u8 gic400::distif::read_ipriority_spi(size_t idx) {
+    size_t cpu = get_cpu(*this, "ipriority_spi");
+    return read_ipriority(cpu, NPRV + idx, ipriority_spi[idx]);
+}
+
+void gic400::distif::write_ipriority_spi(u8 val, size_t idx) {
+    size_t cpu = get_cpu(*this, "ipriority_spi");
+    write_ipriority(cpu, NPRV + idx, ipriority_spi[idx], val);
+}
+
 u32 gic400::distif::read_itargets_ppi(size_t idx) {
     // local cpu is always target for its own SGIs and PPIs
     return 0x01010101 << get_cpu(*this, "intt");
@@ -568,15 +621,24 @@ gic400::distif::distif(const sc_module_name& nm):
     icactiver_spi.on_write(&distif::write_icactiver_spi);
 
     ipriority_sgi.set_banked();
-    ipriority_sgi.sync_never();
+    ipriority_sgi.sync_always();
     ipriority_sgi.allow_read_write();
+    ipriority_sgi.no_writeback();
+    ipriority_sgi.on_read(&distif::read_ipriority_sgi);
+    ipriority_sgi.on_write(&distif::write_ipriority_sgi);
 
     ipriority_ppi.set_banked();
-    ipriority_ppi.sync_never();
+    ipriority_ppi.sync_always();
     ipriority_ppi.allow_read_write();
+    ipriority_ppi.no_writeback();
+    ipriority_ppi.on_read(&distif::read_ipriority_ppi);
+    ipriority_ppi.on_write(&distif::write_ipriority_ppi);
 
-    ipriority_sgi.sync_never();
-    ipriority_sgi.allow_read_write();
+    ipriority_spi.sync_always();
+    ipriority_spi.allow_read_write();
+    ipriority_spi.no_writeback();
+    ipriority_spi.on_read(&distif::read_ipriority_spi);
+    ipriority_spi.on_write(&distif::write_ipriority_spi);
 
     itargets_ppi.set_banked();
     itargets_ppi.sync_always();
