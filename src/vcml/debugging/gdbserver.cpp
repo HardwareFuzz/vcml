@@ -14,6 +14,11 @@
 namespace vcml {
 namespace debugging {
 
+static bool is_hex_char(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
+}
+
 static bool parse_ids(const string& ids, int& pid, int& tid) {
     if (sscanf(ids.c_str(), "p%x.%x", &pid, &tid) == 2)
         return true;
@@ -86,8 +91,12 @@ string gdbserver::create_stop_reply() {
     ss << mkstr("T%02xthread:%llx;", GDBSIG_TRAP, m_c_target->tid);
 
     if (m_hit_wp_addr && m_hit_wp_type != VCML_ACCESS_NONE) {
-        const char wp_type = m_hit_wp_type == VCML_ACCESS_READ ? 'r' : 'a';
-        ss << mkstr("%cwatch:%llx;", wp_type, m_hit_wp_addr->start);
+        const char* wp_type = "";
+        if (m_hit_wp_type == VCML_ACCESS_READ)
+            wp_type = "r";
+        else if (m_hit_wp_type == VCML_ACCESS_READ_WRITE)
+            wp_type = "a";
+        ss << mkstr("%swatch:%llx;", wp_type, m_hit_wp_addr->start);
     }
     m_hit_wp_addr = nullptr;
     m_hit_wp_type = VCML_ACCESS_NONE;
@@ -358,6 +367,8 @@ string gdbserver::handle_xfer(int client, const string& cmd) {
 
     if (object == "features" && annex == "target.xml") {
         if (m_q_target->xml.empty()) {
+            if (m_q_target->arch == nullptr)
+                return rsp_error(ENOENT);
             stringstream ss;
             m_q_target->arch->write_xml(m_q_target->tgt, ss);
             m_q_target->xml = ss.str();
@@ -366,7 +377,7 @@ string gdbserver::handle_xfer(int client, const string& cmd) {
         if (offset > m_q_target->xml.length())
             return rsp_error(EINVAL);
 
-        bool more = offset + length < m_q_target->xml.length();
+        bool more = length < m_q_target->xml.length() - offset;
         return (more ? "m" : "l") + m_q_target->xml.substr(offset, length);
     }
 
@@ -551,19 +562,36 @@ string gdbserver::handle_reg_write_all(int client, const string& cmd) {
         return rsp_error(ENOENT);
     }
 
+    size_t required = 0;
+    for (const cpureg* reg : m_g_target->cpuregs) {
+        if (reg->is_writeable())
+            required += reg->total_size() * 2;
+    }
+
     const char* str = cmd.c_str() + 1;
+    if (strlen(str) < required) {
+        log_warn("malformed command '%s'", cmd.c_str());
+        return rsp_error(EINVAL);
+    }
+
+    for (size_t i = 0; i < required; i++) {
+        if (!is_hex_char(str[i])) {
+            log_warn("error parsing register values in '%s'", cmd.c_str());
+            return rsp_error(EINVAL);
+        }
+    }
+
     for (const cpureg* reg : m_g_target->cpuregs) {
         if (!reg->is_writeable())
             continue;
 
-        if (strlen(str) < reg->total_size() * 2) {
-            log_warn("malformed command '%s'", cmd.c_str());
-            return rsp_error(EINVAL);
-        }
-
         vector<u8> val(reg->total_size());
-        for (u64 byte = 0; byte < val.size(); byte++, str += 2)
-            sscanf(str, "%02hhx", val.data() + byte);
+        for (u64 byte = 0; byte < val.size(); byte++, str += 2) {
+            if (sscanf(str, "%02hhx", val.data() + byte) != 1) {
+                log_warn("error parsing register value near %s", str);
+                return rsp_error(EINVAL);
+            }
+        }
 
         if (!m_g_target->tgt.is_host_endian()) {
             for (size_t i = 0; i < val.size(); i += reg->size)
@@ -646,9 +674,19 @@ string gdbserver::handle_mem_write(int client, const string& cmd) {
 
     data++;
 
+    size_t len = strlen(data);
+    if (len != size * 2) {
+        log_warn("mem_write expected %llu hex chars, got %zu", size * 2, len);
+        return rsp_error(EINVAL);
+    }
+
     vector<u8> buffer;
     buffer.resize(size);
     for (unsigned long long i = 0; i < size; i++) {
+        if (!is_hex_char(data[2 * i + 0]) || !is_hex_char(data[2 * i + 1])) {
+            log_warn("malformed hex data in '%s'", cmd.c_str());
+            return rsp_error(EINVAL);
+        }
         buffer[i] = from_hex_ascii(data[2 * i + 0]) << 4 |
                     from_hex_ascii(data[2 * i + 1]);
     }
@@ -721,7 +759,6 @@ string gdbserver::handle_breakpoint_set(int client, const string& cmd) {
         return rsp_error(EINVAL);
     }
 
-    const range wp(addr, addr + length - 1);
     switch (type) {
     case GDB_BREAKPOINT_SW:
     case GDB_BREAKPOINT_HW:
@@ -732,25 +769,27 @@ string gdbserver::handle_breakpoint_set(int client, const string& cmd) {
         break;
 
     case GDB_WATCHPOINT_WRITE:
-        for (auto& gtgt : m_targets) {
-            if (!gtgt.tgt.insert_watchpoint(wp, VCML_ACCESS_WRITE, this))
-                return rsp_error(EIO);
-        }
-        break;
-
     case GDB_WATCHPOINT_READ:
-        for (auto& gtgt : m_targets) {
-            if (!gtgt.tgt.insert_watchpoint(wp, VCML_ACCESS_READ, this))
-                return rsp_error(EIO);
+    case GDB_WATCHPOINT_ACCESS: {
+        if (length == 0 || addr + length - 1 < addr) {
+            log_warn("invalid watchpoint range 0x%llx (len %llu)", addr,
+                     length);
+            return rsp_error(EINVAL);
         }
-        break;
 
-    case GDB_WATCHPOINT_ACCESS:
+        const range wp(addr, addr + length - 1);
+        vcml_access acs = VCML_ACCESS_READ_WRITE;
+        if (type == GDB_WATCHPOINT_WRITE)
+            acs = VCML_ACCESS_WRITE;
+        else if (type == GDB_WATCHPOINT_READ)
+            acs = VCML_ACCESS_READ;
+
         for (auto& gtgt : m_targets) {
-            if (!gtgt.tgt.insert_watchpoint(wp, VCML_ACCESS_READ_WRITE, this))
+            if (!gtgt.tgt.insert_watchpoint(wp, acs, this))
                 return rsp_error(EIO);
         }
         break;
+    }
 
     default:
         log_warn("unknown breakpoint type %llu", type);
@@ -772,7 +811,6 @@ string gdbserver::handle_breakpoint_delete(int client, const string& cmd) {
         return rsp_error(EINVAL);
     }
 
-    const range wp(addr, addr + length - 1);
     switch (type) {
     case GDB_BREAKPOINT_SW:
     case GDB_BREAKPOINT_HW:
@@ -783,25 +821,27 @@ string gdbserver::handle_breakpoint_delete(int client, const string& cmd) {
         break;
 
     case GDB_WATCHPOINT_WRITE:
-        for (auto& gtgt : m_targets) {
-            if (!gtgt.tgt.remove_watchpoint(wp, VCML_ACCESS_WRITE, this))
-                return rsp_error(EIO);
-        }
-        break;
-
     case GDB_WATCHPOINT_READ:
-        for (auto& gtgt : m_targets) {
-            if (!gtgt.tgt.remove_watchpoint(wp, VCML_ACCESS_READ, this))
-                return rsp_error(EIO);
+    case GDB_WATCHPOINT_ACCESS: {
+        if (length == 0 || addr + length - 1 < addr) {
+            log_warn("invalid watchpoint range 0x%llx (len %llu)", addr,
+                     length);
+            return rsp_error(EINVAL);
         }
-        break;
 
-    case GDB_WATCHPOINT_ACCESS:
+        const range wp(addr, addr + length - 1);
+        vcml_access acs = VCML_ACCESS_READ_WRITE;
+        if (type == GDB_WATCHPOINT_WRITE)
+            acs = VCML_ACCESS_WRITE;
+        else if (type == GDB_WATCHPOINT_READ)
+            acs = VCML_ACCESS_READ;
+
         for (auto& gtgt : m_targets) {
-            if (!gtgt.tgt.remove_watchpoint(wp, VCML_ACCESS_READ_WRITE, this))
+            if (!gtgt.tgt.remove_watchpoint(wp, acs, this))
                 return rsp_error(EIO);
         }
         break;
+    }
 
     default:
         log_warn("unknown breakpoint type %llu", type);
