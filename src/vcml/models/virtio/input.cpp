@@ -18,16 +18,20 @@ void input::config_update_name() {
     if (m_config.subsel)
         return;
 
-    m_config.size = snprintf(m_config.u.string, sizeof(m_config.u.string),
-                             "%s", devname.c_str());
+    int len = snprintf(m_config.u.string, sizeof(m_config.u.string), "%s",
+                       devname.c_str());
+    if (len > 0)
+        m_config.size = min<size_t>(len, sizeof(m_config.u.string) - 1);
 }
 
 void input::config_update_serial() {
     if (m_config.subsel)
         return;
 
-    m_config.size = snprintf(m_config.u.string, sizeof(m_config.u.string),
-                             VCML_VERSION_STRING);
+    int len = snprintf(m_config.u.string, sizeof(m_config.u.string), "%s",
+                       VCML_VERSION_STRING);
+    if (len > 0)
+        m_config.size = min<size_t>(len, sizeof(m_config.u.string) - 1);
 }
 
 void input::config_update_devids() {
@@ -251,9 +255,30 @@ void input::identify(virtio_device_desc& desc) {
 
 bool input::notify(u32 vqid) {
     vq_message msg;
-    while (virtio_in->get(vqid, msg))
-        m_messages.push(msg);
-    return true;
+    switch (vqid) {
+    case VIRTQUEUE_EVENT:
+        while (virtio_in->get(vqid, msg))
+            m_messages.push(msg);
+        return true;
+
+    case VIRTQUEUE_STATUS:
+        while (virtio_in->get(vqid, msg)) {
+            ui::input_event ev = {};
+            if (msg.length_in() >= sizeof(ev)) {
+                msg.copy_in(ev);
+                log_debug("status event type %hu, code %hu, value %d",
+                          ev.type, ev.code, ev.state);
+            }
+
+            if (!virtio_in->put(vqid, msg))
+                return false;
+        }
+        return true;
+
+    default:
+        log_warn("illegal virtqueue id %u", vqid);
+        return false;
+    }
 }
 
 void input::read_features(u64& features) {
