@@ -23,42 +23,54 @@ u32 pl031::read_dr() {
 
 void pl031::write_mr(u32 val) {
     mr = val;
-    update();
+    update(true);
 }
 
 void pl031::write_lr(u32 val) {
-    m_offset += val - read_dr();
+    m_offset = val - static_cast<u32>(time_to_sec(sc_time_stamp()));
     lr = val;
-    update();
+    update(true);
 }
 
 void pl031::write_cr(u32 val) {
     VCML_LOG_REG_BIT_CHANGE(CR_ENABLE, cr, val);
+    bool was_enabled = (cr & CR_ENABLE) != 0;
     cr = val & CR_ENABLE;
-    if (!(cr & CR_ENABLE))
-        m_offset = 0;
-    update();
+    update(!was_enabled && (cr & CR_ENABLE));
 }
 
 void pl031::write_imsc(u32 val) {
     imsc = !!val;
-    update();
+    update(false);
 }
 
 void pl031::write_icr(u32 val) {
     if (val & 1)
         ris = 0;
-    update();
+    update(false);
 }
 
 void pl031::update() {
+    update(true);
+}
+
+void pl031::update(bool check_match) {
     m_notify.cancel();
 
-    u32 next = mr - read_dr();
-    if (next == 0) {
-        ris = 1;
-    } else {
-        m_notify.notify(next, SC_SEC);
+    if (cr & CR_ENABLE) {
+        u32 now = read_dr();
+        u32 next = mr - now;
+        if (next == 0) {
+            if (check_match)
+                ris = 1;
+        } else {
+            sc_time subsec = sc_time_stamp() -
+                             sc_time((double)time_to_sec(sc_time_stamp()), SC_SEC);
+            sc_time delay = sc_time((double)next, SC_SEC) - subsec;
+            if (delay <= SC_ZERO_TIME)
+                delay = sc_time(1.0, SC_SEC);
+            m_notify.notify(delay);
+        }
     }
 
     irq = (ris & imsc) && (cr & CR_ENABLE);
@@ -130,7 +142,7 @@ void pl031::reset() {
     for (size_t i = 0; i < cid.count(); i++)
         cid[i] = (AMBA_CID >> (i * 8)) & 0xff;
 
-    update();
+    update(false);
 };
 
 VCML_EXPORT_MODEL(vcml::timers::pl031, name, args) {

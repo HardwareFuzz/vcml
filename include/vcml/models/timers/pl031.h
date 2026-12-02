@@ -39,6 +39,7 @@ private:
     void write_icr(u32 val);
 
     void update();
+    void update(bool check_match);
 
 public:
     enum amba_ids : u32 {
