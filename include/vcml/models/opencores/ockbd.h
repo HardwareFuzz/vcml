@@ -33,6 +33,7 @@ private:
     queue<u8> m_key_fifo;
 
     ui::keyboard m_keyboard;
+    sc_event m_ev;
 
     void update();
     void key_event(u32 key, u32 down);
@@ -55,6 +56,9 @@ public:
     ockbd(const sc_module_name& name);
     virtual ~ockbd();
     VCML_KIND(opencores::ockbd);
+
+    virtual void reset() override;
+    virtual void handle_clock_update(hz_t oldclk, hz_t newclk) override;
 };
 
 } // namespace opencores

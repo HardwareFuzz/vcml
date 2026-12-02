@@ -16,29 +16,35 @@ namespace vcml {
 namespace opencores {
 
 void ockbd::update() {
-    ui::input_event event;
-    while (m_keyboard.pop_event(event)) {
-        if (event.is_key()) {
-            u8 scancode = (u8)(event.code & 0xff);
-            bool down = event.state > 0;
+    if (!rst.read()) {
+        ui::input_event event;
+        while (m_keyboard.pop_event(event)) {
+            if (event.is_key()) {
+                u8 scancode = (u8)(event.code & 0xff);
+                bool down = event.state > 0;
 
-            if (!down)
-                scancode |= MOD_RELEASE;
+                if (!down)
+                    scancode |= MOD_RELEASE;
 
-            if (m_key_fifo.size() < fifosize)
-                m_key_fifo.push(scancode);
-            else
-                log_debug("FIFO full, dropping key");
+                if (m_key_fifo.size() < fifosize)
+                    m_key_fifo.push(scancode);
+                else
+                    log_debug("FIFO full, dropping key");
+            }
         }
+
+        if (!irq && !m_key_fifo.empty())
+            log_debug("setting IRQ");
+
+        irq = !m_key_fifo.empty();
     }
 
-    if (!irq && !m_key_fifo.empty())
-        log_debug("setting IRQ");
-
-    irq = !m_key_fifo.empty();
-
     sc_time quantum = tlm_global_quantum::instance().get();
-    next_trigger(max(clock_cycle(), quantum));
+    sc_time delay = max(clock_cycle(), quantum);
+    if (delay > SC_ZERO_TIME)
+        next_trigger(delay);
+    else
+        next_trigger(m_ev);
 }
 
 u8 ockbd::read_khr() {
@@ -65,6 +71,7 @@ ockbd::ockbd(const sc_module_name& nm):
     peripheral(nm),
     m_key_fifo(),
     m_keyboard("keyboard"),
+    m_ev("ev"),
     khr("khr", 0x0, 0),
     irq("irq"),
     in("in"),
@@ -81,6 +88,23 @@ ockbd::ockbd(const sc_module_name& nm):
 
 ockbd::~ockbd() {
     // nothing to do
+}
+
+void ockbd::reset() {
+    peripheral::reset();
+    while (!m_key_fifo.empty())
+        m_key_fifo.pop();
+    ui::input_event event;
+    while (m_keyboard.pop_event(event)) {
+        // drop buffered pre-reset events
+    }
+    irq = false;
+}
+
+void ockbd::handle_clock_update(hz_t oldclk, hz_t newclk) {
+    peripheral::handle_clock_update(oldclk, newclk);
+    if (oldclk == 0 && newclk > 0)
+        m_ev.notify(SC_ZERO_TIME);
 }
 
 VCML_EXPORT_MODEL(vcml::opencores::ockbd, name, args) {
