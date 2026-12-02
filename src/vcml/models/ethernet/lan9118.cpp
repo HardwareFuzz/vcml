@@ -384,7 +384,7 @@ u16 lan9118_phy::read_int_source() {
 }
 
 void lan9118_phy::write_int_mask(u16 val) {
-    int_mask = val & IRQ_MASK;
+    int_mask = val & PHY_IRQ_MASK;
     m_parent.update_irq();
 }
 
@@ -637,6 +637,8 @@ void lan9118::gpt_restart() {
         return;
 
     u32 load = gpt_cfg & GPT_CFG_LOAD_MASK;
+    if (load == 0)
+        load = 0x10000;
     m_gpt_ev.notify(m_gpt_cycle * load);
     m_gpt_start = sc_time_stamp();
 }
@@ -742,6 +744,11 @@ void lan9118::rx_thread() {
                 rx_drop++;
             }
         }
+
+        if (delay == SC_ZERO_TIME)
+            delay = clock_cycle();
+        if (delay == SC_ZERO_TIME)
+            delay = phy.rxtx_delay(64);
 
         update_irq();
         wait(delay);
@@ -1337,15 +1344,22 @@ lan9118::~lan9118() {
 void lan9118::reset() {
     m_eeprom.allow_read_only();
     m_last_reset = sc_time_stamp();
+    m_deas_ev.cancel();
+    m_deas_delta = SC_ZERO_TIME;
+    m_deas_limit = SC_ZERO_TIME;
 
     m_tx_pkt.reset();
     m_tx_packets.clear();
+    m_tx_status_fifo.clear();
+    m_rx_data_fifo.clear();
+    m_rx_status_fifo.clear();
 
     reset_fifo_size(5 * KiB);
 
     peripheral::reset();
     eeprom_reload();
     gpt_restart();
+    update_irq();
 }
 
 void lan9118::update_irq() {
