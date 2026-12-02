@@ -347,7 +347,7 @@ enum iofence_func3 : u64 {
 };
 
 using IODIR_PID = field<2, 20, u64>;
-using IODIR_DID = field<30, 16, u64>;
+using IODIR_DID = field<30, 24, u64>;
 
 enum iodir_bits : u64 {
     IODIR_DV = bit(23),
@@ -658,17 +658,22 @@ bool iommu::check_context(const context& ctx) const {
         return false;
     if (ctx.tc & TC_PDTV) {
         switch (get_field<PDTP_MODE>(ctx.satp)) {
+        case PDTP_BARE:
+            break;
         case PDTP_PD8:
             if (!(caps & CAPS_PD8))
                 return false;
+            break;
         case PDTP_PD17:
             if (!(caps & CAPS_PD17))
                 return false;
+            break;
         case PDTP_PD20:
             if (!(caps & CAPS_PD20))
                 return false;
-        default:
             break;
+        default:
+            return false;
         }
     } else {
         if (ctx.tc & TC_DPE)
@@ -889,7 +894,7 @@ int iommu::fetch_context(const tlm_sbi& info, bool dmi, context& ctx) {
         size_t pdidx[3];
         pdidx[0] = extract(pasid, 0, 8);
         pdidx[1] = extract(pasid, 8, 9);
-        pdidx[2] = extract(pasid, 17, 2);
+        pdidx[2] = extract(pasid, 17, 3);
 
         switch (mode) {
         case PDTP_BARE:
@@ -1063,7 +1068,7 @@ iommu::vmcfg iommu::get_vm_config(const context& ctx, bool g) {
         cfg.root = get_field<IOHGATP_PPN>(ctx.gatp) << PAGE_BITS;
         cfg.adue = ctx.tc & TC_GADE;
         cfg.sum = false;
-        if (ctx.tc & TC_SXL) {
+        if (fctl & FCTL_GXL) {
             cfg.ptesize = 4;
             cfg.pbmt = false;
             switch (get_field<IOHGATP_MODE>(ctx.gatp)) {
@@ -1401,7 +1406,7 @@ bool iommu::translate(tlm_generic_payload& tx, const tlm_sbi& info, bool dmi,
             req.exec = info.is_insn;
             req.r = tx.is_read();
             req.w = tx.is_write();
-            req.pgaddr = tx.get_address() & PAGE_MASK;
+            req.pgaddr = tx.get_address() >> PAGE_BITS;
             tx.set_response_status(TLM_COMMAND_ERROR_RESPONSE);
             report_pgreq(req);
             return 0;
@@ -1462,7 +1467,7 @@ void iommu::increment_counter(context& ctx, u32 event) {
         if (hpmevt & IOHPMEVT_DV_GSCV) {
             u32 mask = ~0u;
             if (hpmevt & IOHPMEVT_DMASK)
-                mask = ~(mask ^ (mask + 1));
+                mask = ~(did_gscid ^ (did_gscid + 1));
 
             if ((did & mask) != (did_gscid & mask))
                 continue;
@@ -1476,7 +1481,7 @@ void iommu::increment_counter(context& ctx, u32 event) {
         if (iohpmctr[i - 1] == 0) { // overflow
             iohpmevt[i - 1] |= IOHPMEVT_OF;
             iocntovf |= cntmask;
-            update_ipsr(IPSR_PIP, 0);
+            update_ipsr(IPSR_PMIP, 0);
         }
     }
 }
@@ -1548,6 +1553,8 @@ void iommu::write_ddtp(u64 val) {
 
     m_contexts.clear();
     m_iotlb_s.clear();
+    m_iotlb_g.clear();
+    invalidate_direct_mem_ptr(0ull, ~0ull);
 
     ddtp = (ddtp & ~mask) | (val & mask);
 }
@@ -1577,7 +1584,7 @@ void iommu::write_pqh(u32 val) {
     if (pqcsr & PQCSR_BUSY)
         return;
 
-    u32 mask = (2u << fqb.get_field<PQB_LOG2SZ>()) - 1;
+    u32 mask = (2u << pqb.get_field<PQB_LOG2SZ>()) - 1;
     pqh = val & mask;
 }
 
@@ -1774,6 +1781,8 @@ void iommu::handle_iotinval(const command& cmd) {
         if (inval_g)
             invalidate_some(m_iotlb_g, filter);
     }
+
+    invalidate_direct_mem_ptr(0ull, ~0ull);
 }
 
 void iommu::handle_iofence(const command& cmd) {
@@ -1813,10 +1822,9 @@ void iommu::handle_iodir(const command& cmd) {
         }
 
         invalidate_some(m_contexts, [did, pid](const context& ctx) {
-            u64 gscid = get_field<IOHGATP_GSCID>(ctx.gatp);
-            u64 pscid = get_field<TA_PSCID>(ctx.ta);
-            return gscid == did && pscid == pid;
+            return ctx.device_id == did && ctx.process_id == pid;
         });
+        invalidate_direct_mem_ptr(0ull, ~0ull);
 
         break;
     }
@@ -1826,10 +1834,10 @@ void iommu::handle_iodir(const command& cmd) {
             invalidate_all(m_contexts);
         } else {
             invalidate_some(m_contexts, [did](const context& ctx) {
-                u64 gscid = get_field<IOHGATP_GSCID>(ctx.gatp);
-                return gscid == did;
+                return ctx.device_id == did;
             });
         }
+        invalidate_direct_mem_ptr(0ull, ~0ull);
 
         break;
     }
@@ -2099,7 +2107,7 @@ void iommu::worker() {
 void iommu::overflow() {
     m_counter_val |= COUNTER_OV;
     iocntovf |= COUNTER_OVF;
-    update_ipsr(IPSR_PIP, 0);
+    update_ipsr(IPSR_PMIP, 0);
 }
 
 void iommu::update_cqcsr(u32 setmask) {
@@ -2177,6 +2185,10 @@ void iommu::report_pgreq(const pgreq& req) {
 
 void iommu::send_msi(u32 irq) {
     u64 vector = extract(icvec.get(), irq * 4, 4) + 1;
+    if (2 * vector + 1 >= msi_cfg_tbl.count()) {
+        log_warn("msi vector %llu out of bounds", vector);
+        return;
+    }
     u64 addr = msi_cfg_tbl[2 * vector] & MSI_VECTOR_ADDR;
     u32 ctrl = get_field<MSI_VECTOR_CTRL>(msi_cfg_tbl[2 * vector + 1]);
     u32 data = get_field<MSI_VECTOR_DATA>(msi_cfg_tbl[2 * vector + 1]);
@@ -2377,6 +2389,7 @@ void iommu::reset() {
     load_capabilities();
     m_contexts.clear();
     m_iotlb_s.clear();
+    m_iotlb_g.clear();
     invalidate_direct_mem_ptr(0ull, ~0ull);
     restart_counter(0);
 }
