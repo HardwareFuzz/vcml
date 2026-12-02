@@ -41,14 +41,18 @@ void oci2c::write_cmd(u8 val) {
     if ((val & (CMD_STA | CMD_WR)) == (CMD_STA | CMD_WR)) {
         ack = i2c.start(m_tx);
         sr |= SR_IF;
-    } else if (val & CMD_STO) {
-        ack = i2c.stop();
-        sr |= SR_IF;
     } else if (val & CMD_RD) {
         ack = i2c.transport(m_rx);
         sr |= SR_IF;
     } else if (val & CMD_WR) {
         ack = i2c.transport(m_tx);
+        sr |= SR_IF;
+    }
+
+    if (val & CMD_STO) {
+        i2c_response stop_ack = i2c.stop();
+        if (success(ack))
+            ack = stop_ack;
         sr |= SR_IF;
     }
 
@@ -101,6 +105,7 @@ void oci2c::reset() {
     m_tx = 0xff;
     m_rx = 0xff;
     peripheral::reset();
+    update();
 }
 
 VCML_EXPORT_MODEL(vcml::i2c::oci2c, name, args) {
