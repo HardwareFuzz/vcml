@@ -14,7 +14,7 @@ namespace vcml {
 namespace serial {
 
 void pl011::serial_receive(u8 data) {
-    if (is_enabled() || is_rx_enabled()) {
+    if (is_enabled() && is_rx_enabled()) {
         if (m_fifo.size() < m_fifo_size)
             m_fifo.push(data);
         else {
@@ -77,6 +77,7 @@ void pl011::write_dr(u16 val) {
 void pl011::write_rsr(u8 val) {
     //  A write to this register clears the framing, parity, break,
     //  and overrun errors. The data value is not important.
+    rsr = 0;
     ris &= ~(RIS_FE | RIS_PE | RIS_BE | RIS_OE);
     update();
 }
@@ -98,6 +99,7 @@ void pl011::write_lcr(u8 val) {
     m_fifo_size = (val & LCR_FEN) ? FIFOSIZE : 1;
 
     lcr = val & LCR_H_M;
+    update();
 }
 
 void pl011::write_cr(u16 val) {
@@ -135,7 +137,7 @@ void pl011::write_icr(u16 val) {
 pl011::pl011(const sc_module_name& nm):
     peripheral(nm),
     serial_host(),
-    m_fifo_size(),
+    m_fifo_size(1),
     m_fifo(),
     dr("dr", 0x000, 0x0),
     rsr("rsr", 0x004, 0x0),
@@ -232,6 +234,7 @@ void pl011::reset() {
     while (!m_fifo.empty())
         m_fifo.pop();
 
+    m_fifo_size = 1;
     irq = false;
 }
 

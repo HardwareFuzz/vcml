@@ -92,7 +92,7 @@ public:
         RIS_PE = 1 << 8,  // Parity Error Interrupt Status
         RIS_BE = 1 << 9,  // Break Error Interrupt Status
         RIS_OE = 1 << 10, // Overrun Error Interrupt Status
-        RIS_M = 0x7f      // Raw Interrupt Status Mask
+        RIS_M = 0x7ff     // Raw Interrupt Status Mask
     };
 
     enum lcr_bits : u32 {
