@@ -38,7 +38,7 @@ gic400::irq_state::irq_state():
     signaled(0),
     group(0),
     model(N_N),
-    trigger(EDGE) {
+    trigger(ALL_CPU) {
     // nothing to do
 }
 
@@ -163,7 +163,7 @@ void gic400::distif::write_isenabler_ppi(u32 val) {
         if (val & (1 << irq)) {
             m_parent->enable_irq(irq, mask);
             if (m_parent->get_irq_level(irq, mask) &&
-                m_parent->get_irq_trigger(irq) == gic400::LEVEL) {
+                m_parent->get_irq_trigger(irq, mask) == gic400::LEVEL) {
                 m_parent->set_irq_pending(irq, true, mask);
             }
         }
@@ -360,16 +360,20 @@ u32 gic400::distif::read_itargets_ppi(size_t idx) {
 }
 
 void gic400::distif::write_icfgr(u32 value) {
-    icfgr_ppi = value & 0xaaaaaaaa; // odd bits are reserved, zero them out
+    size_t cpu = get_cpu(*this, "icfgr_ppi");
+    cpu_mask_t mask = bit(cpu);
+    icfgr_ppi.bank(cpu) = value & 0xaaaaaaaa; // odd bits are reserved
 
     size_t irq = NSGI;
     for (size_t i = 0; i < NPPI; i++) {
         if (value & (2 << (i * 2))) {
-            m_parent->set_irq_trigger(irq + i, gic400::EDGE);
-            log_debug("irq %zu configured to be edge sensitive", irq + i);
+            m_parent->set_irq_trigger(irq + i, gic400::EDGE, mask);
+            log_debug("irq %zu on cpu %zu configured to be edge sensitive",
+                      irq + i, cpu);
         } else {
-            m_parent->set_irq_trigger(irq + i, gic400::LEVEL);
-            log_debug("irq %zu configured to be level sensitive", irq + i);
+            m_parent->set_irq_trigger(irq + i, gic400::LEVEL, mask);
+            log_debug("irq %zu on cpu %zu configured to be level sensitive",
+                      irq + i, cpu);
         }
     }
 
@@ -590,6 +594,7 @@ gic400::distif::distif(const sc_module_name& nm):
     icfgr_sgi.sync_on_read();
     icfgr_sgi.ignore_write();
 
+    icfgr_ppi.set_banked();
     icfgr_ppi.sync_on_write();
     icfgr_ppi.allow_read_write();
     icfgr_ppi.on_write(&distif::write_icfgr);
@@ -1642,12 +1647,12 @@ void gic400::handle_ppi(size_t cpu, size_t idx, bool state) {
 
     set_irq_level(irq, state, mask);
     set_irq_signaled(irq, false, gic400::ALL_CPU);
-    if (get_irq_trigger(irq) == EDGE && state)
+    if (get_irq_trigger(irq, mask) == EDGE && state)
         set_irq_pending(irq, true, mask);
 
 #if defined(HAVE_INSCIGHT) && defined(INSCIGHT_IRQ_LEVEL) && \
     defined(INSCIGHT_IRQ_EDGE)
-    if (get_irq_trigger(irq) == LEVEL)
+    if (get_irq_trigger(irq, mask) == LEVEL)
         INSCIGHT_IRQ_LEVEL(id(), irq, state);
     else
         INSCIGHT_IRQ_EDGE(id(), irq, state);

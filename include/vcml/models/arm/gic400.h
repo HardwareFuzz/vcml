@@ -105,7 +105,7 @@ public:
         cpu_mask_t group;
 
         handling_model model;
-        trigger_mode trigger;
+        cpu_mask_t trigger;
 
         irq_state();
     };
@@ -419,8 +419,9 @@ public:
 
     cpu_mask_t get_cpu_mask(size_t cpu, size_t irq);
 
-    trigger_mode get_irq_trigger(size_t irq);
-    void set_irq_trigger(size_t irq, trigger_mode t);
+    trigger_mode get_irq_trigger(size_t irq, cpu_mask_t mask = ALL_CPU);
+    void set_irq_trigger(size_t irq, trigger_mode t,
+                         cpu_mask_t mask = ALL_CPU);
 
     group_mode get_irq_group(size_t irq, cpu_mask_t m);
     void set_irq_group(size_t irq, group_mode g, cpu_mask_t m);
@@ -535,9 +536,10 @@ inline gic400::cpu_mask_t gic400::get_cpu_mask(size_t cpu, size_t irq) {
     return get_irq_model(irq) == N_1 ? ALL_CPU : bit(cpu);
 }
 
-inline gic400::trigger_mode gic400::get_irq_trigger(size_t irq) {
+inline gic400::trigger_mode gic400::get_irq_trigger(size_t irq,
+                                                    cpu_mask_t mask) {
     VCML_ERROR_ON(irq >= NIRQ, "invalid irq: %zu", irq);
-    return m_irq_state[irq].trigger;
+    return (m_irq_state[irq].trigger & mask) ? EDGE : LEVEL;
 }
 
 inline gic400::group_mode gic400::get_irq_group(size_t irq, cpu_mask_t m) {
@@ -553,9 +555,13 @@ inline void gic400::set_irq_group(size_t irq, group_mode g, cpu_mask_t m) {
         m_irq_state[irq].group |= m;
 }
 
-inline void gic400::set_irq_trigger(size_t irq, trigger_mode t) {
+inline void gic400::set_irq_trigger(size_t irq, trigger_mode t,
+                                    cpu_mask_t mask) {
     VCML_ERROR_ON(irq >= NIRQ, "invalid irq: %zu", irq);
-    m_irq_state[irq].trigger = t;
+    if (t == EDGE)
+        m_irq_state[irq].trigger |= mask;
+    else
+        m_irq_state[irq].trigger &= ~mask;
 }
 
 inline void gic400::set_irq_signaled(size_t irq, bool signaled, u8 mask) {
@@ -574,8 +580,8 @@ inline bool gic400::irq_signaled(size_t irq, u8 mask) {
 inline bool gic400::test_pending(size_t irq, u8 mask) {
     VCML_ERROR_ON(irq >= NIRQ, "invalid irq: %zu", irq);
     return (is_irq_pending(irq, mask) ||
-            (get_irq_trigger(irq) == LEVEL && get_irq_level(irq, mask) &&
-             !irq_signaled(irq, mask)));
+            (get_irq_trigger(irq, mask) == LEVEL &&
+             get_irq_level(irq, mask) && !irq_signaled(irq, mask)));
 }
 
 inline bool gic400::vifctrl::is_lr_pending(size_t lr, size_t cpu) {
