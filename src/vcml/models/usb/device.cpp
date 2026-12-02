@@ -142,10 +142,11 @@ void write_data(u8*& ptr, size_t& size, const device_desc& desc) {
 
 template <>
 void write_data(u8*& ptr, size_t& size, const string& desc) {
-    write_data<u8>(ptr, size, 2 + 2 * desc.length());
+    size_t len = min<size_t>(desc.length(), 126);
+    write_data<u8>(ptr, size, 2 + 2 * len);
     write_data<u8>(ptr, size, USB_DT_STRING);
-    for (auto& ch : desc)
-        write_data<u16>(ptr, size, ch);
+    for (size_t i = 0; i < len; i++)
+        write_data<u16>(ptr, size, (u8)desc[i]);
 }
 
 bool device::cmd_usb_attach(const vector<string>& args, ostream& os) {
@@ -245,10 +246,13 @@ usb_result device::set_configuration(u8 data) {
 
     for (size_t i = 0; i < m_desc.configs.size(); i++) {
         if (m_desc.configs[i].value == data) {
+            usb_result res = switch_configuration(m_desc.configs[i]);
+            if (failed(res))
+                return res;
             m_config = m_desc.configs.data() + i;
             m_iface_altsettings.clear();
             m_state = STATE_CONFIGURED;
-            return switch_configuration(*m_config);
+            return res;
         }
     }
 
@@ -288,8 +292,11 @@ usb_result device::set_interface(size_t idx, u16 altset) {
 
     for (const interface_desc& ifx : m_config->interfaces) {
         if (ifx.interface_number == idx && ifx.alternate_setting == altset) {
+            usb_result res = switch_interface(idx, ifx);
+            if (failed(res))
+                return res;
             m_iface_altsettings[idx] = altset;
-            return switch_interface(idx, ifx);
+            return res;
         }
     }
 
@@ -375,8 +382,16 @@ usb_result device::handle_control(u16 req, u16 val, u16 idx, u8* data,
     switch (req) {
     case USB_REQ_OUT | USB_REQ_DEVICE | USB_REQ_SET_ADDRESS: {
         log_debug("set_address(%hu)", val);
+        if (val > 127)
+            return USB_RESULT_STALL;
         m_address = val;
-        m_state = STATE_ADDRESSED;
+        if (val == 0) {
+            m_state = STATE_DEFAULT;
+            m_config = nullptr;
+            m_iface_altsettings.clear();
+        } else {
+            m_state = STATE_ADDRESSED;
+        }
         return USB_RESULT_SUCCESS;
     }
 
