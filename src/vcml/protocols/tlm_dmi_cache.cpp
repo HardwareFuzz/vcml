@@ -27,8 +27,19 @@ static bool dmi_is_mergeable(const tlm_dmi& a, const tlm_dmi& b) {
 
     unsigned char* ptr1 = a.get_dmi_ptr();
     unsigned char* ptr2 = b.get_dmi_ptr();
-    if (ptr1 + b.get_start_address() - a.get_start_address() != ptr2)
+    if (!ptr1 || !ptr2)
         return false;
+    uintptr_t p1 = reinterpret_cast<uintptr_t>(ptr1);
+    uintptr_t p2 = reinterpret_cast<uintptr_t>(ptr2);
+    if (b.get_start_address() >= a.get_start_address()) {
+        u64 diff = b.get_start_address() - a.get_start_address();
+        if (p2 < p1 || p2 - p1 != diff)
+            return false;
+    } else {
+        u64 diff = a.get_start_address() - b.get_start_address();
+        if (p1 < p2 || p1 - p2 != diff)
+            return false;
+    }
     return true;
 }
 
@@ -38,8 +49,10 @@ static tlm_dmi dmi_merge(const tlm_dmi& a, const tlm_dmi& b) {
     tlm_dmi result = a;
     if (b.get_end_address() > result.get_end_address())
         result.set_end_address(b.get_end_address());
-    if (b.get_start_address() < result.get_start_address())
-        dmi_set_start_address(result, b.get_start_address());
+    if (b.get_start_address() < result.get_start_address()) {
+        result.set_start_address(b.get_start_address());
+        result.set_dmi_ptr(b.get_dmi_ptr());
+    }
 
     return result;
 }
@@ -53,6 +66,11 @@ tlm_dmi_cache::~tlm_dmi_cache() {
 }
 
 void tlm_dmi_cache::insert_locked(const tlm_dmi& dmi) {
+    if (!dmi.get_dmi_ptr() || dmi.is_none_allowed() ||
+        dmi.get_start_address() > dmi.get_end_address()) {
+        return;
+    }
+
     tlm_dmi merged(dmi);
     while (true) {
         vector<tlm_dmi>::iterator it = std::find_if(
@@ -98,18 +116,16 @@ bool tlm_dmi_cache::invalidate(const range& r) {
 
         invalidations++;
 
-        if (r.start > 0) {
+        if (r.start > dmi.get_start_address()) {
             tlm_dmi front(dmi);
             front.set_end_address(r.start - 1);
-            if (front.get_start_address() < front.get_end_address())
-                insert_locked(front);
+            insert_locked(front);
         }
 
-        if (r.end != (u64)-1) {
+        if (r.end < dmi.get_end_address()) {
             tlm_dmi back(dmi);
             dmi_set_start_address(back, r.end + 1);
-            if (back.get_start_address() < back.get_end_address())
-                insert_locked(back);
+            insert_locked(back);
         }
     }
 

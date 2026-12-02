@@ -28,10 +28,21 @@ private:
     void insert_locked(const tlm_dmi& dmi);
 
 public:
-    size_t get_entry_limit() const { return m_limit; }
-    void set_entry_limit(size_t lim) { m_limit = lim; }
+    size_t get_entry_limit() const {
+        lock_guard<mutex> guard(m_mtx);
+        return m_limit;
+    }
+    void set_entry_limit(size_t lim) {
+        lock_guard<mutex> guard(m_mtx);
+        m_limit = lim;
+        if (m_entries.size() > m_limit)
+            m_entries.resize(m_limit);
+    }
 
-    vector<tlm_dmi> get_entries() { return m_entries; }
+    vector<tlm_dmi> get_entries() {
+        lock_guard<mutex> guard(m_mtx);
+        return m_entries;
+    }
     const vector<tlm_dmi>& get_entries() const { return m_entries; }
 
     tlm_dmi_cache();
@@ -55,6 +66,8 @@ inline bool tlm_dmi_cache::lookup(const range& addr, tlm_command command,
 
 inline bool tlm_dmi_cache::lookup(u64 addr, u64 size, tlm_command command,
                                   tlm_dmi& dmi) {
+    if (size == 0 || addr + size - 1 < addr)
+        return false;
     return lookup({ addr, addr + size - 1 }, command, dmi);
 }
 
@@ -99,7 +112,11 @@ inline u64 dmi_get_size(const tlm_dmi& dmi) {
 }
 
 inline unsigned char* dmi_get_ptr(const tlm_dmi& dmi, u64 addr) {
-    return dmi.get_dmi_ptr() + addr - dmi.get_start_address();
+    if (!dmi.get_dmi_ptr())
+        return nullptr;
+    if (addr >= dmi.get_start_address())
+        return dmi.get_dmi_ptr() + (addr - dmi.get_start_address());
+    return dmi.get_dmi_ptr() - (dmi.get_start_address() - addr);
 }
 
 inline void dmi_set_start_address(tlm_dmi& dmi, u64 addr) {
