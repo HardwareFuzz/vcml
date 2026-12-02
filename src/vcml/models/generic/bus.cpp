@@ -75,17 +75,19 @@ const bus_mapping& bus::lookup(tlm_target_socket& s, const range& mem) const {
 
     auto it = m_mappings.upper_bound(search);
 
-    for (auto rit = std::make_reverse_iterator(it);
-         rit != m_mappings.rend() && rit->addr.includes(mem); rit++) {
+    const bus_mapping* any_match = nullptr;
+    for (auto rit = std::make_reverse_iterator(it); rit != m_mappings.rend();
+         rit++) {
+        if (!rit->addr.includes(mem))
+            continue;
         if (rit->source == port)
             return *rit;
+        if (rit->source == bus_mapping::SOURCE_ANY && any_match == nullptr)
+            any_match = &(*rit);
     }
 
-    for (auto rit = std::make_reverse_iterator(it);
-         rit != m_mappings.rend() && rit->addr.includes(mem); rit++) {
-        if (rit->source == bus_mapping::SOURCE_ANY)
-            return *rit;
-    }
+    if (any_match != nullptr)
+        return *any_match;
 
     auto def = m_defaults.find(port);
     if (def == m_defaults.end())
@@ -231,9 +233,22 @@ bool bus::get_direct_mem_ptr(tlm_target_socket& origin,
     if (!use_dmi)
         return false;
 
-    // default routes must not grant DMI over other mapped regions
+    // default routes and shared mappings must not grant DMI over private overlays
+    size_t port = in.index_of(origin);
     bool def = is_default(m);
-    range limit = def ? default_window(in.index_of(origin), addr) : m.addr;
+    range limit = def ? default_window(port, addr) : m.addr;
+    if (!def && m.source == bus_mapping::SOURCE_ANY) {
+        for (const bus_mapping& other : m_mappings) {
+            if (other.source != port)
+                continue;
+            if (other.addr.includes(addr))
+                return false;
+            if (other.addr.end < addr && other.addr.end >= limit.start)
+                limit.start = other.addr.end + 1;
+            if (other.addr.start > addr && other.addr.start <= limit.end)
+                limit.end = other.addr.start - 1;
+        }
+    }
 
     // clip in target address space to avoid wrapping around
     u64 span = limit.end - m.addr.start;
@@ -241,6 +256,9 @@ bool bus::get_direct_mem_ptr(tlm_target_socket& origin,
     u64 hi = span > ~0ull - m.offset ? ~0ull : m.offset + span;
     u64 s = dmi.get_start_address();
     u64 e = dmi.get_end_address();
+
+    if (e < lo || s > hi)
+        return false;
 
     if (s < lo) {
         if (!def)
