@@ -884,7 +884,7 @@ u32 gic400::cpuif::get_active_prio(size_t cpu) {
     for (int i = 0; i < 4; i++) {
         u32 mask = apr.bank(cpu, i) | nsapr.bank(cpu, i);
         if (mask)
-            return (i * 32 + ctz(mask)) << (bpr.bank(cpu) + 1);
+            return (i * 32 + ctz(mask)) << (BPR_MIN + 1);
     }
 
     return gic400::IDLE_PRIO;
@@ -892,20 +892,18 @@ u32 gic400::cpuif::get_active_prio(size_t cpu) {
 
 void gic400::cpuif::update_rpr_and_apr(size_t cpu, size_t irq, bool drop) {
     bool secure = !m_parent->secure || in_secure_transaction();
-    u32 irq_prio = m_parent->get_irq_priority(cpu, irq);
     u32 group_prio = m_parent->get_irq_group_priority(cpu, irq);
-    u32 preemption = group_prio >> (bpr.bank(cpu) + 1);
+    u32 preemption = group_prio >> (BPR_MIN + 1);
     u32 reg = preemption / 32;
     u32 idx = preemption % 32;
 
     u32& mask = secure ? apr.bank(cpu, reg) : nsapr.bank(cpu, reg);
-    if (drop) {
+    if (drop)
         mask &= ~bit(idx);
-        rpr.bank(cpu) = get_active_prio(cpu);
-    } else {
+    else
         mask |= bit(idx);
-        rpr.bank(cpu) = irq_prio;
-    }
+
+    rpr.bank(cpu) = get_active_prio(cpu);
 }
 
 gic400::cpuif::cpuif(const sc_module_name& nm):
@@ -1496,19 +1494,20 @@ pair<bool, bool> gic400::update_excp_state(size_t cpu, size_t& irq,
     if (prio >= pmr || !pend)
         return { false, false };
 
-    u32 msk = get_prio_mask(bpr, false, virt);
-    u32 amsk;
-    if (ctlr & GICC_CTLR_CBPR)
-        amsk = msk;
-    else
-        amsk = get_prio_mask(abpr, true, virt);
+    u32 running_prio = rpr;
+    if (virt) {
+        u32 msk = get_prio_mask(bpr, false, virt);
+        u32 amsk = (ctlr & GICC_CTLR_CBPR) ? msk
+                                           : get_prio_mask(abpr, true, virt);
+        running_prio = (group == GRP0) ? (rpr & msk) : (rpr & amsk);
+    }
 
     if (group == GRP0 && (ctlr & GICC_CTLR_ENABLE_GROUP0) && !active &&
-        prio < (rpr & msk)) {
+        prio < running_prio) {
         next_irq = true;
         next_grp0 = true;
     } else if (group == GRP1 && (ctlr & GICC_CTLR_ENABLE_GROUP1) && !active &&
-               prio < (rpr & amsk)) {
+               prio < running_prio) {
         next_irq = true;
         next_grp0 = false;
     }
@@ -1568,11 +1567,13 @@ void gic400::update(bool virt) {
 
 u8 gic400::get_irq_group_priority(size_t cpu, size_t irq) {
     u32 bpr;
-    if (!(cpuif.ctlr & GICC_CTLR_CBPR) &&
-        (get_irq_group(irq, cpu) & (1 << cpu)))
-        bpr = cpuif.abpr - 1;
-    else
-        bpr = cpuif.bpr;
+    if (!(cpuif.ctlr.bank(cpu) & GICC_CTLR_CBPR) &&
+        get_irq_group(irq, get_cpu_mask(cpu, irq)) == GRP1) {
+        u32 abpr = cpuif.abpr.bank(cpu);
+        bpr = abpr > 0 ? abpr - 1 : 0;
+    } else {
+        bpr = cpuif.bpr.bank(cpu);
+    }
 
     // BPR
     //  0: group priority bits are [7:1];

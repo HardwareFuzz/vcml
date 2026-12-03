@@ -545,15 +545,16 @@ public:
             << "failed to read GICC_IAR of cpu0";
         EXPECT_EQ(val, 32) << "read wrong interrupt value from GICC_IAR";
         wait(SC_ZERO_TIME);
-        val = 0x0;
+        val = 0xff;
 
         // trigger bug in gic400::get_irq_prioriy: lookup in wrong priority
         // register (SGI instead of SPI)
         EXPECT_OK(cpuif_out.readw(GICC_RPR, val, sbi_cpuid(0)))
             << "failed to read GICC_RPR of cpu0";
-        EXPECT_EQ(val, 0x01)
+        EXPECT_EQ(val, 0x00)
             << "running priority of cpu0 in GICC_RPR is wrong, "
-            << "check gic400::get_irq_priority";
+            << "check gic400::get_irq_priority (group priority for 0x01 with "
+            << "BPR=0 is 0x00)";
 
         val = 0x20;
         EXPECT_OK(cpuif_out.writew(GICC_EOIR, val, sbi_cpuid(0)))
@@ -989,11 +990,11 @@ public:
         // group
         spi_out[2].write(true);
 
-        val = 0x0;
+        val = 0xff;
         EXPECT_OK(cpuif_out.readw(GICC_RPR, val, sbi_cpuid(0)))
             << "failed to read GICC_RPR";
-        EXPECT_EQ(val, 0x1) << "GICC_RPR should be 1023"
-                            << " -> handling of interrupt of priority 1";
+        EXPECT_EQ(val, 0x0) << "GICC_RPR should be 0x00"
+                            << " -> group priority of priority 1 with BPR=0";
 
         // cpu0 writes interrupt ID 32 = 0x20 to EOIR register
         val = 0x21;
