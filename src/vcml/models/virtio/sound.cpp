@@ -402,7 +402,10 @@ u32 sound::handle_pcm_info(vq_message& msg) {
     msg.copy_in(hdr);
     if (hdr.size < sizeof(virtio_snd_pcm_info))
         return VIRTIO_SND_S_BAD_MSG;
-    if (msg.length_out() != sizeof(u32) + hdr.count * hdr.size)
+    if (hdr.start_id >= STREAMID_NUM || hdr.count > STREAMID_NUM - hdr.start_id)
+        return VIRTIO_SND_S_BAD_MSG;
+    u64 total = (u64)hdr.count * (u64)hdr.size;
+    if (msg.length_out() != sizeof(u32) + total)
         return VIRTIO_SND_S_BAD_MSG;
 
     for (u32 i = 0; i < hdr.count; i++) {
@@ -500,6 +503,9 @@ u32 sound::handle_pcm_prepare(vq_message& msg) {
         return VIRTIO_SND_S_BAD_MSG;
 
     msg.copy_in(hdr);
+    auto* stream = lookup_stream(hdr.stream_id);
+    if (!stream)
+        return VIRTIO_SND_S_BAD_MSG;
     log_debug("prepare stream %u", hdr.stream_id);
     return VIRTIO_SND_S_OK;
 }
@@ -631,31 +637,49 @@ void sound::tx_thread() {
         while (m_streamtx.state != STATE_STOPPED) {
             vq_message msg;
             if (!virtio_in->get(VIRTQUEUE_TX, msg)) {
-                m_streamtx.state = STATE_STOPPED;
-                break;
+                if (m_streamtx.state == STATE_RELEASED)
+                    m_streamtx.state = STATE_STOPPED;
+                else
+                    wait(m_txev);
+                continue;
             }
 
+            auto write_tx_error = [&](u32 status, const char* reason) {
+                log_warn("tx transfer failed (%s): %s", reason,
+                         virtio_snd_code_str(status));
+                if (msg.length_out() >= sizeof(virtio_snd_pcm_status)) {
+                    virtio_snd_pcm_status sts{ status, 0 };
+                    msg.copy_out(sts);
+                } else if (msg.length_out() >= sizeof(u32)) {
+                    msg.copy_out(status);
+                }
+            };
+
             if (msg.length_in() < sizeof(virtio_snd_pcm_xfer)) {
-                set_response_status(msg, VIRTIO_SND_S_BAD_MSG);
+                write_tx_error(VIRTIO_SND_S_BAD_MSG, "short transfer header");
             } else if (m_streamtx.state == STATE_RUNNING) {
                 virtio_snd_pcm_xfer hdr{};
                 virtio_snd_pcm_status sts{};
                 msg.copy_in(hdr);
 
-                size_t buflen = msg.length_in() - sizeof(hdr);
-                sc_time delay = virtio_snd_buffer_duration(
-                    buflen, m_streamtx.format, m_streamtx.channels,
-                    m_streamtx.rate);
+                if (hdr.stream_id != STREAMID_TX) {
+                    write_tx_error(VIRTIO_SND_S_BAD_MSG, "invalid stream id");
+                } else {
+                    size_t buflen = msg.length_in() - sizeof(hdr);
+                    sc_time delay = virtio_snd_buffer_duration(
+                        buflen, m_streamtx.format, m_streamtx.channels,
+                        m_streamtx.rate);
 
-                vector<u8> buf(buflen);
-                msg.copy_in(buf, sizeof(hdr));
-                m_output.xfer(buf);
+                    vector<u8> buf(buflen);
+                    msg.copy_in(buf, sizeof(hdr));
+                    m_output.xfer(buf);
 
-                wait(delay);
+                    wait(delay);
 
-                sts.status = VIRTIO_SND_S_OK;
-                sts.latency_bytes = buflen;
-                msg.copy_out(sts);
+                    sts.status = VIRTIO_SND_S_OK;
+                    sts.latency_bytes = buflen;
+                    msg.copy_out(sts);
+                }
             }
 
             virtio_in->put(VIRTQUEUE_TX, msg);
@@ -671,30 +695,50 @@ void sound::rx_thread() {
         while (m_streamrx.state != STATE_STOPPED) {
             vq_message msg;
             if (!virtio_in->get(VIRTQUEUE_RX, msg)) {
-                m_streamrx.state = STATE_STOPPED;
-                break;
+                if (m_streamrx.state == STATE_RELEASED)
+                    m_streamrx.state = STATE_STOPPED;
+                else
+                    wait(m_rxev);
+                continue;
             }
 
-            if (msg.length_out() < sizeof(virtio_snd_pcm_status)) {
-                set_response_status(msg, VIRTIO_SND_S_BAD_MSG);
+            auto write_rx_error = [&](u32 status, const char* reason) {
+                log_warn("rx transfer failed (%s): %s", reason,
+                         virtio_snd_code_str(status));
+                if (msg.length_out() >= sizeof(virtio_snd_pcm_status)) {
+                    virtio_snd_pcm_status sts{ status, 0 };
+                    size_t buflen = msg.length_out() - sizeof(sts);
+                    msg.copy_out(sts, buflen);
+                } else if (msg.length_out() >= sizeof(u32)) {
+                    msg.copy_out(status);
+                }
+            };
+
+            if (msg.length_in() < sizeof(virtio_snd_pcm_xfer) ||
+                msg.length_out() < sizeof(virtio_snd_pcm_status)) {
+                write_rx_error(VIRTIO_SND_S_BAD_MSG, "invalid transfer length");
             } else if (m_streamrx.state == STATE_RUNNING) {
                 virtio_snd_pcm_xfer hdr{};
                 virtio_snd_pcm_status sts{};
                 msg.copy_in(hdr);
 
-                size_t buflen = msg.length_out() - sizeof(sts);
-                sc_time delay = virtio_snd_buffer_duration(
-                    buflen, m_streamrx.format, m_streamrx.channels,
-                    m_streamrx.rate);
-                wait(delay);
+                if (hdr.stream_id != STREAMID_RX) {
+                    write_rx_error(VIRTIO_SND_S_BAD_MSG, "invalid stream id");
+                } else {
+                    size_t buflen = msg.length_out() - sizeof(sts);
+                    sc_time delay = virtio_snd_buffer_duration(
+                        buflen, m_streamrx.format, m_streamrx.channels,
+                        m_streamrx.rate);
+                    wait(delay);
 
-                vector<u8> buf(buflen);
-                m_input.xfer(buf);
-                msg.copy_out(buf);
+                    vector<u8> buf(buflen);
+                    m_input.xfer(buf);
+                    msg.copy_out(buf);
 
-                sts.status = VIRTIO_SND_S_OK;
-                sts.latency_bytes = buflen;
-                msg.copy_out(sts, buflen);
+                    sts.status = VIRTIO_SND_S_OK;
+                    sts.latency_bytes = buflen;
+                    msg.copy_out(sts, buflen);
+                }
             }
 
             virtio_in->put(VIRTQUEUE_RX, msg);
@@ -801,8 +845,24 @@ sound::~sound() {
 }
 
 void sound::reset() {
+    if (m_streamtx.state == STATE_RUNNING)
+        m_output.stop();
+    if (m_streamtx.channels != 0 && m_streamtx.state != STATE_RELEASED)
+        m_output.shutdown();
+    if (m_streamrx.state == STATE_RUNNING)
+        m_input.stop();
+    if (m_streamrx.channels != 0 && m_streamrx.state != STATE_RELEASED)
+        m_input.shutdown();
+
     m_streamtx.state = STATE_STOPPED;
+    m_streamtx.channels = 0;
+    m_streamtx.format = 0;
+    m_streamtx.rate = 0;
+
     m_streamrx.state = STATE_STOPPED;
+    m_streamrx.channels = 0;
+    m_streamrx.format = 0;
+    m_streamrx.rate = 0;
 }
 
 VCML_EXPORT_MODEL(vcml::virtio::sound, name, args) {
