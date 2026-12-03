@@ -119,6 +119,8 @@ public:
     ocfbc(const sc_module_name& name);
     virtual ~ocfbc();
     VCML_KIND(opencores::ocfbc);
+
+    virtual void reset() override;
 };
 
 } // namespace opencores

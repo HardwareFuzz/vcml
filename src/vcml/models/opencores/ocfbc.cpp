@@ -25,37 +25,25 @@ void ocfbc::write_stat(u32 val) {
     // only the lower 8 bits are writable
     val = (stat & 0xffffff00) | (val & 0xff);
 
-    if ((stat & STAT_SINT) && !(val & STAT_SINT)) {
+    constexpr u32 STAT_IRQ_MASK = STAT_SINT | STAT_LUINT | STAT_VINT |
+                                  STAT_HINT | STAT_VBSINT | STAT_CBSINT;
+
+    if ((stat & STAT_SINT) && !(val & STAT_SINT))
         log_debug("clearing system error interrupt");
-        irq = false;
-    }
-
-    if ((stat & STAT_LUINT) && !(val & STAT_LUINT)) {
+    if ((stat & STAT_LUINT) && !(val & STAT_LUINT))
         log_debug("clearing FIFO underrun interrupt");
-        irq = false;
-    }
-
-    if ((stat & STAT_VINT) && !(val & STAT_VINT)) {
+    if ((stat & STAT_VINT) && !(val & STAT_VINT))
         log_debug("clearing vertical interrupt");
-        irq = false;
-    }
-
-    if ((stat & STAT_HINT) && !(val & STAT_HINT)) {
+    if ((stat & STAT_HINT) && !(val & STAT_HINT))
         log_debug("clearing horizontal interrupt");
-        irq = false;
-    }
-
-    if ((stat & STAT_VBSINT) && !(val & STAT_VBSINT)) {
+    if ((stat & STAT_VBSINT) && !(val & STAT_VBSINT))
         log_debug("clearing video bank switch interrupt");
-        irq = false;
-    }
-
-    if ((stat & STAT_CBSINT) && !(val & STAT_CBSINT)) {
+    if ((stat & STAT_CBSINT) && !(val & STAT_CBSINT))
         log_debug("clearing color bank switch interrupt");
-        irq = false;
-    }
 
     stat = val;
+    if ((stat & STAT_IRQ_MASK) == 0)
+        irq = false;
 }
 
 void ocfbc::write_ctrl(u32 val) {
@@ -88,7 +76,7 @@ void ocfbc::write_ctrl(u32 val) {
         m_xres = (htim & 0xffff) + 1;
         m_yres = (vtim & 0xffff) + 1;
         m_bpp = OCFBC_BPP(val);
-        m_pc = (val & CTLR_PC) == CTLR_PC;
+        m_pc = (m_bpp == 1) && ((val & CTLR_PC) == CTLR_PC);
 
         create();
     }
@@ -135,11 +123,11 @@ tlm_response_status ocfbc::write(const range& addr, const void* ptr,
 }
 
 void ocfbc::create() {
-    u32 base = (stat & STAT_AVMP) ? vbarb : vbara;
-    u32 size = m_xres * m_yres * m_bpp;
+    u64 base = (stat & STAT_AVMP) ? vbarb : vbara;
+    u64 size = (u64)m_xres * (u64)m_yres * (u64)m_bpp;
     u8* vram = nullptr;
 
-    if (allow_dmi) {
+    if (allow_dmi && size > 0 && base <= UINT64_MAX - (size - 1)) {
         const range area(base, base + size - 1);
         vram = out.lookup_dmi_ptr(area, VCML_ACCESS_READ);
     }
@@ -183,7 +171,7 @@ void ocfbc::create() {
     // cannot use DMI with pseudocolor
     if (!vram || m_pc) {
         log_debug("copying vnc framebuffer from vram");
-        m_fb = new u8[mode.size];
+        m_fb = new u8[mode.size]();
         m_display.setup(mode, m_fb);
     } else {
         log_debug("mapping vnc framebuffer into vram");
@@ -251,15 +239,19 @@ void ocfbc::render() {
     if (ctlr & CTLR_CBSWE) {
         stat ^= STAT_ACMP;   // toggle ACMP bit
         ctlr &= ~CTLR_CBSWE; // clear CBSWE bit
-        if (ctlr & CTLR_CBSIE)
+        if (ctlr & CTLR_CBSIE) {
+            stat |= STAT_CBSINT;
             irq = true;
+        }
     }
 
     if (ctlr & CTLR_VBSWE) {
         stat ^= STAT_AVMP;   // toggle AVMP bit
         ctlr &= ~CTLR_VBSWE; // clear VBSWE bit
-        if (ctlr & CTLR_VBSIE)
+        if (ctlr & CTLR_VBSIE) {
+            stat |= STAT_VBSINT;
             irq = true;
+        }
     }
 
     if (ctlr & CTLR_VIE) {
@@ -280,7 +272,8 @@ void ocfbc::update() {
         render();
 
         sc_time delta = sc_time_stamp() - t;
-        sc_time frame(1.0 / clock, SC_SEC);
+        hz_t hz = clock > 0 ? clock.get() : 60;
+        sc_time frame(1.0 / hz, SC_SEC);
 
         if (delta < frame) {
             wait(frame - delta); // wait until next frame
@@ -344,6 +337,26 @@ ocfbc::ocfbc(const sc_module_name& nm):
 ocfbc::~ocfbc() {
     if (m_fb != nullptr)
         delete[] m_fb;
+}
+
+void ocfbc::reset() {
+    peripheral::reset();
+
+    m_enable.cancel();
+    m_xres = 0;
+    m_yres = 0;
+    m_bpp = 0;
+    m_pc = false;
+    std::memset(m_palette, 0, sizeof(m_palette));
+
+    m_display.setup(ui::videomode(), nullptr);
+
+    if (m_fb != nullptr) {
+        delete[] m_fb;
+        m_fb = nullptr;
+    }
+
+    irq = false;
 }
 
 VCML_EXPORT_MODEL(vcml::opencores::ocfbc, name, args) {
