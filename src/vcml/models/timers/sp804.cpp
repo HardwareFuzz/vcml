@@ -13,31 +13,57 @@
 namespace vcml {
 namespace timers {
 
+void sp804::timer::update_irq() {
+    irq = m_raw_irq && is_irq_enabled();
+    if (m_timer)
+        m_timer->update_irqc();
+}
+
 void sp804::timer::trigger() {
-    irq = false;
-
     if (is_enabled()) {
-        if (is_irq_enabled())
-            irq = true;
+        m_raw_irq = true;
+        update_irq();
 
-        if (!is_oneshot())
+        if (is_oneshot()) {
+            m_val = 0;
+            m_expired = true;
+            m_prev = SC_ZERO_TIME;
+            m_next = SC_ZERO_TIME;
+        } else {
             schedule(is_periodic() ? load : 0xffffffff);
+        }
     }
-
-    m_timer->update_irqc();
 }
 
 void sp804::timer::schedule(u32 ticks) {
     m_ev.cancel();
+    m_expired = false;
+    m_prev = SC_ZERO_TIME;
+    m_next = SC_ZERO_TIME;
 
-    if (!is_enabled())
+    if (!is_enabled()) {
+        m_val = ticks;
+        m_ticks = ticks;
         return;
+    }
 
     if (!is_32bit())
         ticks &= 0xffff;
 
-    hz_t effclk = clk / get_prescale_divider();
-    sc_time delta((double)ticks / (double)effclk, SC_SEC);
+    m_val = ticks;
+    m_ticks = ticks;
+
+    double effclk = (double)clk / (double)get_prescale_divider();
+    if (effclk <= 0.0)
+        return;
+
+    u64 delay_ticks = ticks;
+    if (delay_ticks == 0 && !is_oneshot())
+        delay_ticks = 1;
+
+    sc_time delta((double)delay_ticks / effclk, SC_SEC);
+    if (delta == SC_ZERO_TIME && !is_oneshot())
+        delta = sc_core::sc_get_time_resolution();
 
     m_prev = sc_time_stamp();
     m_next = m_prev + delta;
@@ -46,18 +72,28 @@ void sp804::timer::schedule(u32 ticks) {
 
 u32 sp804::timer::read_value() {
     if (!is_enabled())
-        return load;
+        return m_val;
 
-    double delta = (sc_time_stamp() - m_prev) / (m_next - m_prev);
-    return load * (1.0 - delta);
+    if (m_expired)
+        return 0;
+
+    if (m_next <= m_prev)
+        return m_val;
+
+    sc_time now = sc_time_stamp();
+    if (now >= m_next)
+        return 0;
+
+    double delta = (now - m_prev) / (m_next - m_prev);
+    return (u32)(m_ticks * (1.0 - delta));
 }
 
 u32 sp804::timer::read_ris() {
-    return irq.read() ? 0x1 : 0x0;
+    return m_raw_irq ? 0x1 : 0x0;
 }
 
 u32 sp804::timer::read_mis() {
-    return is_irq_enabled() ? read_ris() : 0x0;
+    return (m_raw_irq && is_irq_enabled()) ? 0x1 : 0x0;
 }
 
 void sp804::timer::write_load(u32 val) {
@@ -69,13 +105,34 @@ void sp804::timer::write_load(u32 val) {
 void sp804::timer::write_control(u32 val) {
     if (((val >> CTLR_PRESCALE_O) & CTLR_PRESCALE_M) == 3)
         log_warn("invalid prescaler value defined");
+
+    bool was_enabled = is_enabled();
+    bool was_oneshot = is_oneshot();
+    u32 old_cfg = control & ~(u32)CONTROL_IRQEN;
+    if (was_enabled)
+        m_val = read_value();
+
     control = val & (u32)CONTROL_M;
-    schedule(load);
+    update_irq();
+
+    u32 new_cfg = control & ~(u32)CONTROL_IRQEN;
+    if (!is_enabled()) {
+        m_ev.cancel();
+        m_prev = SC_ZERO_TIME;
+        m_next = SC_ZERO_TIME;
+    } else if (!was_enabled) {
+        if (!m_expired || !is_oneshot())
+            schedule(m_val);
+    } else if (m_expired && was_oneshot && !is_oneshot()) {
+        schedule(m_val);
+    } else if (new_cfg != old_cfg && !m_expired) {
+        schedule(m_val);
+    }
 }
 
 void sp804::timer::write_intclr(u32 val) {
-    irq = false;
-    m_timer->update_irqc();
+    m_raw_irq = false;
+    update_irq();
 }
 
 void sp804::timer::write_bgload(u32 val) {
@@ -88,6 +145,10 @@ sp804::timer::timer(const sc_module_name& nm):
     m_ev("event"),
     m_prev(SC_ZERO_TIME),
     m_next(SC_ZERO_TIME),
+    m_ticks(0),
+    m_val(0xffffffff),
+    m_expired(false),
+    m_raw_irq(false),
     m_timer(dynamic_cast<sp804*>(get_parent_object())),
     load("load", 0x00, 0x00000000),
     value("value", 0x04, 0xffffffff),
@@ -138,6 +199,12 @@ sp804::timer::~timer() {
 void sp804::timer::reset() {
     peripheral::reset();
     m_ev.cancel();
+    m_prev = SC_ZERO_TIME;
+    m_next = SC_ZERO_TIME;
+    m_ticks = 0;
+    m_val = 0xffffffff;
+    m_expired = false;
+    m_raw_irq = false;
     irq = false;
 }
 

@@ -44,8 +44,13 @@ public:
         sc_event m_ev;
         sc_time m_prev;
         sc_time m_next;
+        u32 m_ticks;
+        u32 m_val;
+        bool m_expired;
+        bool m_raw_irq;
         sp804* m_timer;
 
+        void update_irq();
         void trigger();
         void schedule(u32 ticks);
 
