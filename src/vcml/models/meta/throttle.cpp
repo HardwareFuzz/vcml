@@ -58,12 +58,31 @@ static u64 throttle_time_us(const sc_time& t, double rtf) {
 }
 
 void throttle::update() {
+    bool warned_zero_interval = false;
     while (true) {
-        wait(update_interval);
+        sc_time interval = update_interval.get();
+        if (interval == SC_ZERO_TIME) {
+            if (!warned_zero_interval) {
+                log_warn("update_interval is zero; pausing throttling");
+                warned_zero_interval = true;
+            }
+            if (m_throttling) {
+                log_debug("throttling stopped");
+                m_throttling = false;
+            }
+            m_extra = 0;
+            wait(std::max(sc_time(10, SC_MS), sc_core::sc_get_time_resolution()));
+            m_start = mwr::timestamp_us();
+            continue;
+        }
+
+        warned_zero_interval = false;
+        wait(interval);
 
         if (rtf > 0.0) {
-            u64 real = mwr::timestamp_us() - m_start + m_extra;
-            u64 sysc = throttle_time_us(update_interval, rtf);
+            u64 now = mwr::timestamp_us();
+            u64 real = (now >= m_start ? now - m_start : 0) + m_extra;
+            u64 sysc = throttle_time_us(interval, rtf);
 
             if (sysc > real) {
                 if (!m_throttling)
@@ -77,6 +96,12 @@ void throttle::update() {
                 m_throttling = false;
             }
 
+            m_start = mwr::timestamp_us();
+        } else {
+            if (m_throttling)
+                log_debug("throttling stopped");
+            m_throttling = false;
+            m_extra = 0;
             m_start = mwr::timestamp_us();
         }
     }
