@@ -155,10 +155,11 @@ void scsi_write(u8* ptr, size_t len, u64 data) {
 }
 
 void scsi_write_str(u8* buf, size_t len, const string& str) {
+    if (len == 0)
+        return;
     for (size_t i = 0; i < len - 1; i++)
         buf[i] = i < str.length() ? str[i] : ' ';
-    if (len > 0)
-        buf[len - 1] = 0;
+    buf[len - 1] = 0;
 }
 
 void scsi_write_sense(u8* buf, size_t len, const scsi_sense& sense) {
@@ -209,6 +210,7 @@ scsi_response scsi_disk::scsi_inquiry_vpd(scsi_request& req) {
     u8 page = req.command[2];
     log_debug("inquire vital product data 0x%02hhx", page);
 
+    req.payload.clear();
     req.payload.push_back(SCSI_DEVICE_DIRECT_ACCESS);
     req.payload.push_back(page);
     req.payload.push_back(0x00);
@@ -228,7 +230,7 @@ scsi_response scsi_disk::scsi_inquiry_vpd(scsi_request& req) {
     case 0x80: { // device serial number
         size_t len = min<size_t>(32, serial.get().length());
         req.payload.insert(req.payload.end(), len, ' ');
-        scsi_write_str(&req.payload.back() - len, len, serial);
+        scsi_write_str(req.payload.data() + req.payload.size() - len, len, serial);
         break;
     }
 
@@ -240,7 +242,7 @@ scsi_response scsi_disk::scsi_inquiry_vpd(scsi_request& req) {
             req.payload.push_back(0x00); // reserved
             req.payload.push_back((u8)len);
             req.payload.insert(req.payload.end(), len, ' ');
-            scsi_write_str(&req.payload.back() - len, len, product);
+            scsi_write_str(req.payload.data() + req.payload.size() - len, len, product);
         }
 
         if (device_wwn) {
@@ -249,7 +251,7 @@ scsi_response scsi_disk::scsi_inquiry_vpd(scsi_request& req) {
             req.payload.push_back(0x00);
             req.payload.push_back(0x08);
             req.payload.insert(req.payload.end(), 8, 0);
-            scsi_write(&req.payload.back() - 8, 8, device_wwn);
+            scsi_write(req.payload.data() + req.payload.size() - 8, 8, device_wwn);
         }
 
         if (port_wwn) {
@@ -258,7 +260,7 @@ scsi_response scsi_disk::scsi_inquiry_vpd(scsi_request& req) {
             req.payload.push_back(0x00);
             req.payload.push_back(0x08);
             req.payload.insert(req.payload.end(), 8, 0);
-            scsi_write(&req.payload.back() - 8, 8, port_wwn);
+            scsi_write(req.payload.data() + req.payload.size() - 8, 8, port_wwn);
         }
 
         if (port_idx) {
@@ -267,7 +269,7 @@ scsi_response scsi_disk::scsi_inquiry_vpd(scsi_request& req) {
             req.payload.push_back(0x00);
             req.payload.push_back(0x04);
             req.payload.insert(req.payload.end(), 4, 0);
-            scsi_write(&req.payload.back() - 4, 4, port_idx);
+            scsi_write(req.payload.data() + req.payload.size() - 4, 4, port_idx);
         }
         break;
     }
@@ -386,11 +388,19 @@ scsi_response scsi_disk::scsi_read_capacity(scsi_request& req, bool is16) {
     return SCSI_GOOD;
 }
 
-scsi_response scsi_disk::scsi_handle_seek(scsi_request& req) {
-    size_t off = scsi_read(req.command + 2, 4) * blocksize();
-    log_debug("seek offset %zu", off);
+static bool scsi_blocks_to_bytes(u64 blocks, size_t bits, size_t& bytes) {
+    if (bits >= std::numeric_limits<size_t>::digits ||
+        blocks > (std::numeric_limits<size_t>::max() >> bits))
+        return false;
+    bytes = static_cast<size_t>(blocks) << bits;
+    return true;
+}
 
-    if (off > capacity()) {
+scsi_response scsi_disk::scsi_handle_seek(scsi_request& req) {
+    size_t off = 0;
+    size_t bits = min<size_t>(blockbits, 15);
+    if (!scsi_blocks_to_bytes(scsi_read(req.command + 2, 4), bits, off) ||
+        off > capacity()) {
         log_warn("seek offset out of bounds: %zu", off);
         m_sense = SENSE_ILLEGAL_FIELD;
         return SCSI_CHECK_CONDITION;
@@ -407,11 +417,14 @@ scsi_response scsi_disk::scsi_handle_seek(scsi_request& req) {
 scsi_response scsi_disk::scsi_handle_read(scsi_request& req, bool is12) {
     size_t pos = is12 ? 6 : 7;
     size_t num = is12 ? 4 : 2;
-    size_t off = scsi_read(req.command + 2, 4) << blockbits;
-    size_t len = scsi_read(req.command + pos, num) << blockbits;
+    size_t off = 0, len = 0;
+    bool ok = scsi_blocks_to_bytes(scsi_read(req.command + 2, 4), blockbits,
+                                   off) &&
+              scsi_blocks_to_bytes(scsi_read(req.command + pos, num),
+                                   blockbits, len);
     log_debug("read offset %zu, %zu bytes", off, len);
 
-    if (len > capacity() || off > capacity() - len) {
+    if (!ok || len > capacity() || off > capacity() - len) {
         log_warn("read out of bounds: %zu/%zu", off, len);
         m_sense = SENSE_ILLEGAL_FIELD;
         return SCSI_CHECK_CONDITION;
@@ -430,13 +443,22 @@ scsi_response scsi_disk::scsi_handle_read(scsi_request& req, bool is12) {
 scsi_response scsi_disk::scsi_handle_write(scsi_request& req, bool is12) {
     size_t pos = is12 ? 6 : 7;
     size_t num = is12 ? 4 : 2;
-    size_t off = scsi_read(req.command + 2, 4) << blockbits;
-    size_t len = scsi_read(req.command + pos, num) << blockbits;
+    size_t off = 0, len = 0;
+    bool ok = scsi_blocks_to_bytes(scsi_read(req.command + 2, 4), blockbits,
+                                   off) &&
+              scsi_blocks_to_bytes(scsi_read(req.command + pos, num),
+                                   blockbits, len);
     log_debug("write offset %zu, %zu bytes", off, len);
 
-    if (len > capacity() || off > capacity() - len) {
+    if (!ok || len > capacity() || off > capacity() - len) {
         log_warn("write out of bounds: %zu/%zu", off, len);
         m_sense = SENSE_ILLEGAL_FIELD;
+        return SCSI_CHECK_CONDITION;
+    }
+
+    if (req.payload.size() < len) {
+        log_warn("write payload too short: %zu < %zu", req.payload.size(), len);
+        m_sense = SENSE_ILLEGAL_PARAM;
         return SCSI_CHECK_CONDITION;
     }
 
@@ -448,7 +470,7 @@ scsi_response scsi_disk::scsi_handle_write(scsi_request& req, bool is12) {
     if (writeignore)
         return SCSI_GOOD;
 
-    if (seek(off) && write(req.payload.data(), req.payload.size()))
+    if (seek(off) && write(req.payload.data(), len))
         return SCSI_GOOD;
 
     m_sense = SENSE_MEDIUM_ERROR;
@@ -467,11 +489,14 @@ static bool is_zero(const vector<u8>& data) {
 scsi_response scsi_disk::scsi_write_same(scsi_request& req, bool is16) {
     size_t pos = is16 ? 10 : 7;
     size_t num = is16 ? 4 : 2;
-    size_t off = scsi_read(req.command + 2, is16 ? 8 : 4) << blockbits;
-    size_t len = scsi_read(req.command + pos, num) << blockbits;
+    size_t off = 0, len = 0;
+    bool ok = scsi_blocks_to_bytes(scsi_read(req.command + 2, is16 ? 8 : 4),
+                                   blockbits, off) &&
+              scsi_blocks_to_bytes(scsi_read(req.command + pos, num),
+                                   blockbits, len);
     log_debug("write_same offset %zu, %zu bytes", off, len);
 
-    if (len > capacity() || off > capacity() - len) {
+    if (!ok || len > capacity() || off > capacity() - len) {
         log_warn("write_same out of bounds: %zu/%zu", off, len);
         m_sense = SENSE_ILLEGAL_FIELD;
         return SCSI_CHECK_CONDITION;
