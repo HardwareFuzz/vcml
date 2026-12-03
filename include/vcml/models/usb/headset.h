@@ -66,6 +66,8 @@ protected:
 
     virtual usb_result handle_control(u16 req, u16 val, u16 idx, u8* data,
                                       size_t length) override;
+
+    virtual void usb_reset_device() override;
 };
 
 } // namespace usb

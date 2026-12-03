@@ -594,6 +594,16 @@ usb_result headset::handle_control(u16 req, u16 val, u16 idx, u8* data,
     }
 }
 
+void headset::usb_reset_device() {
+    device::usb_reset_device();
+    m_input.stop();
+    m_input.shutdown();
+    m_output.stop();
+    m_output.shutdown();
+    m_input_muted = false;
+    m_output_muted = false;
+}
+
 VCML_EXPORT_MODEL(vcml::usb::headset, name, args) {
     return new headset(name);
 }

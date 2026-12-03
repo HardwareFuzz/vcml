@@ -122,6 +122,8 @@ drive::drive(const sc_module_name& nm, const string& img, bool ro, bool wi):
     m_mode(MODE_CBW),
     m_req(),
     m_buflen(),
+    m_rem_in(),
+    m_pad_byte(),
     m_status(),
     m_tag(),
     usb3("usb3", true),
@@ -181,11 +183,19 @@ usb_result drive::get_data(u32 ep, u8* data, size_t len) {
 
     case MODE_DATA_IN: {
         auto& buf = m_req.payload;
-        len = min(len, buf.size());
-        memcpy(data, buf.data(), len);
-        buf.erase(buf.begin(), buf.begin() + len);
-        if (buf.empty())
+        size_t total = min(len, m_rem_in);
+        size_t from_buf = min(total, buf.size());
+        if (from_buf > 0) {
+            memcpy(data, buf.data(), from_buf);
+            buf.erase(buf.begin(), buf.begin() + from_buf);
+        }
+        if (total > from_buf)
+            memset(data + from_buf, m_pad_byte, total - from_buf);
+        m_rem_in -= total;
+        if (m_rem_in == 0) {
+            buf.clear();
             m_mode = MODE_CSW;
+        }
         return USB_RESULT_SUCCESS;
     }
 
@@ -228,25 +238,40 @@ usb_result drive::set_data(u32 ep, const u8* data, size_t len) {
         memcpy(m_req.command, cbw.cmd, 16);
         m_req.payload.clear();
         m_buflen = cbw.data_len;
+        m_rem_in = 0;
+        m_pad_byte = 0;
         m_status = STS_SUCCESS;
         m_tag = cbw.tag;
 
         if (cbw.flags & 0x80) {
             m_mode = m_buflen ? MODE_DATA_IN : MODE_CSW;
+            m_rem_in = m_buflen;
             if (m_buflen && scsi_command_transfers_to_device(cbw.cmd[0])) {
                 log_warn("invalid data direction for %s",
                          scsi_command_str(cbw.cmd[0]));
-                m_req.payload.assign(m_buflen, 0xee);
+                m_req.payload.clear();
+                m_pad_byte = 0xee;
                 m_status = STS_PROTOCOL;
             } else if (failed(disk.scsi_handle_command(m_req))) {
-                m_req.payload.assign(m_buflen, 0xee);
+                m_req.payload.clear();
+                m_pad_byte = 0xee;
                 m_status = STS_ERROR;
             }
 
-            if (m_status == STS_SUCCESS)
-                m_buflen -= min(m_req.payload.size(), m_buflen);
-            m_req.payload.resize(cbw.data_len);
+            if (m_status == STS_SUCCESS) {
+                m_pad_byte = 0x00;
+                if (m_req.payload.size() > m_buflen)
+                    m_req.payload.resize(m_buflen);
+                m_buflen -= m_req.payload.size();
+            }
         } else if (m_buflen) {
+            const size_t max_out = max<size_t>(disk.capacity(), 64 * MiB);
+            if (m_buflen > max_out) {
+                log_warn("out transfer length %zu exceeds limit %zu",
+                         m_buflen, max_out);
+                m_buflen = 0;
+                return USB_RESULT_STALL;
+            }
             m_mode = MODE_DATA_OUT;
         } else {
             if (failed(disk.scsi_handle_command(m_req)))
@@ -281,12 +306,19 @@ usb_result drive::handle_control(u16 req, u16 val, u16 idx, u8* data,
                                  size_t length) {
     switch (req) {
     case USB_REQ_IN | USB_REQ_CLASS | USB_REQ_IFACE | USB_REQ_GET_MAX_LUN:
+        if (val != 0 || idx != 0 || length < 1)
+            return USB_RESULT_STALL;
         data[0] = 0;
         return USB_RESULT_SUCCESS;
     case USB_REQ_OUT | USB_REQ_CLASS | USB_REQ_IFACE | USB_REQ_RESET_DRIVE:
+        if (val != 0 || idx != 0 || length != 0)
+            return USB_RESULT_STALL;
         log_debug("usb mass storage drive reset requested");
         m_mode = MODE_CBW;
         m_req.payload.clear();
+        m_buflen = 0;
+        m_rem_in = 0;
+        m_pad_byte = 0;
         return USB_RESULT_SUCCESS;
     default:
         return device::handle_control(req, val, idx, data, length);
@@ -297,6 +329,11 @@ void drive::usb_reset_device() {
     device::usb_reset_device();
     m_mode = MODE_CBW;
     m_req.payload.clear();
+    m_buflen = 0;
+    m_rem_in = 0;
+    m_pad_byte = 0;
+    m_status = 0;
+    m_tag = 0;
 }
 
 VCML_EXPORT_MODEL(vcml::usb::drive, name, args) {

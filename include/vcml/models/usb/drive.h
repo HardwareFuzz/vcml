@@ -36,6 +36,8 @@ private:
     drive_mode m_mode;
     block::scsi_request m_req;
     size_t m_buflen;
+    size_t m_rem_in;
+    u8 m_pad_byte;
     u32 m_status;
     u32 m_tag;
 
