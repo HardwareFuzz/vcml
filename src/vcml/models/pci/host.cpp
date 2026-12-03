@@ -89,6 +89,16 @@ const char* host::kind() const {
         return "vcml::pci::host";
 }
 
+void host::reset() {
+    component::reset();
+    for (auto& active : m_irq_active)
+        active.clear();
+    irq_a = false;
+    irq_b = false;
+    irq_c = false;
+    irq_d = false;
+}
+
 unsigned int host::transport(tlm_generic_payload& tx, const tlm_sbi& sideband,
                              address_space space) {
     if (tx.get_command() == TLM_IGNORE_COMMAND)
@@ -263,22 +273,33 @@ bool host::pci_dma_write(const pci_initiator_socket& socket, u64 addr,
 
 void host::pci_interrupt(const pci_initiator_socket& socket, pci_irq irq,
                          bool state) {
-    pci_irq actual = pci_irq_swizzle(irq, pci_devno(socket));
+    u32 devno = pci_devno(socket);
+    pci_irq actual = pci_irq_swizzle(irq, devno);
+    if (actual < PCI_IRQ_A || actual > PCI_IRQ_D)
+        VCML_ERROR("invalid PCI_IRQ %d", (int)actual);
+
+    auto& active = m_irq_active[actual - PCI_IRQ_A];
+    if (state)
+        active.insert(devno);
+    else
+        active.erase(devno);
+    bool level = !active.empty();
+
     switch (actual) {
     case PCI_IRQ_A:
-        irq_a = state;
+        irq_a = level;
         break;
 
     case PCI_IRQ_B:
-        irq_b = state;
+        irq_b = level;
         break;
 
     case PCI_IRQ_C:
-        irq_c = state;
+        irq_c = level;
         break;
 
     case PCI_IRQ_D:
-        irq_d = state;
+        irq_d = level;
         break;
 
     default:
@@ -320,20 +341,15 @@ bool host::get_direct_mem_ptr(tlm_target_socket& socket,
     if (!pci_out[m.devno]->pci_get_dmi_ptr(pci, dmi))
         return false;
 
-    u64 s = dmi.get_start_address() + m.addr.start;
-    u64 e = dmi.get_end_address() + m.addr.start;
+    u64 dmi_start = dmi.get_start_address();
+    u64 dmi_end = dmi.get_end_address();
+    if (dmi_start > dmi_end || dmi_start >= m.addr.length())
+        return false;
+    if (dmi_end >= m.addr.length())
+        dmi_end = m.addr.length() - 1;
 
-    if (s < m.addr.start) {
-        log_warn("truncating DMI start from 0x%016llx to 0x%016llx", s,
-                 m.addr.start);
-        s = m.addr.start;
-    }
-
-    if (e > m.addr.end) {
-        log_warn("truncating DMI end from 0x%016llx to 0x%016llx", e,
-                 m.addr.end);
-        e = m.addr.end;
-    }
+    u64 s = m.addr.start + dmi_start;
+    u64 e = m.addr.start + dmi_end;
 
     dmi.set_start_address(s);
     dmi.set_end_address(e);
@@ -347,14 +363,14 @@ void host::invalidate_dmi_mapping(const pci_mapping& m, u64 start, u64 end) {
     if (!m.dmi) // have we ever given out DMI for this mapping?
         return;
 
-    if (start >= m.addr.length())
+    if (start > end || start >= m.addr.length())
         return;
 
     if (end >= m.addr.length())
         end = m.addr.length() - 1;
 
     start += m.addr.start;
-    end += m.addr.end;
+    end += m.addr.start;
 
     if (start <= m.addr.start && end >= m.addr.end)
         m.dmi = false;

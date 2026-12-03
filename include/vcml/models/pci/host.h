@@ -43,6 +43,7 @@ private:
 
     vector<pci_mapping> m_map_mmio;
     vector<pci_mapping> m_map_io;
+    set<u32> m_irq_active[4];
 
     const pci_mapping& lookup(const range& addr, bool io) const;
     const pci_mapping& rev_lookup(u32 devno, int barno) const;
@@ -65,6 +66,8 @@ public:
     host(const sc_module_name& nm, bool express = true);
     virtual ~host();
     virtual const char* kind() const override;
+
+    virtual void reset() override;
 
 protected:
     u32 pci_devno(const pci_initiator_socket& socket) const {

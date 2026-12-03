@@ -73,11 +73,15 @@ struct cap_msi : capability {
     bool is_vector() const { return *msi_control & PCI_MSI_VECTOR; }
 
     bool is_masked(unsigned int vector) const {
-        return msi_mask ? (*msi_mask >> vector) & 1u : false;
+        if (!msi_mask || vector >= 32)
+            return false;
+        return (*msi_mask >> vector) & 1u;
     }
 
     bool is_pending(unsigned int vector) const {
-        return msi_pending ? (*msi_pending >> vector) & 1u : false;
+        if (!msi_pending || vector >= 32)
+            return false;
+        return (*msi_pending >> vector) & 1u;
     }
 
     void set_pending(unsigned int vector, bool set = true);

@@ -41,7 +41,7 @@ cap_pm::cap_pm(const string& nm, u16 caps):
 }
 
 void cap_msi::set_pending(unsigned int vector, bool set) {
-    if (!msi_pending)
+    if (!msi_pending || vector >= 32)
         return;
 
     const u32 mask = 1u << vector;
@@ -403,6 +403,7 @@ void device::reset() {
     }
 
     update_bars();
+    update_irqs();
 
     if (m_msix)
         m_msix->reset();
@@ -674,12 +675,14 @@ void device::write_pm_ctrl(u32 val) {
 }
 
 void device::write_msi_ctrl(u16 val) {
-    size_t num_vectors = (val & PCI_MSI_QSIZE) >> 4;
-    if (num_vectors > m_msi->max_vectors()) {
-        log_warn("exceeding max MSI vectors %zu", num_vectors);
-        num_vectors = m_msi->max_vectors();
-
-        val = (val & ~PCI_MSI_QSIZE) | num_vectors << 4;
+    size_t mme = (val & PCI_MSI_QSIZE) >> 4;
+    size_t mmc = (*m_msi->msi_control & PCI_MSI_QMASK) >> 1;
+    if (mmc > 5)
+        mmc = 5;
+    if (mme > mmc) {
+        log_warn("exceeding max MSI vectors %zu", (size_t)(1ull << mme));
+        mme = mmc;
+        val = (val & ~PCI_MSI_QSIZE) | (u16)(mme << 4);
     }
 
     u16 mask = PCI_MSI_ENABLE | PCI_MSI_QSIZE;
@@ -694,7 +697,9 @@ void device::write_msi_addr(u32 val) {
 }
 
 void device::write_msi_mask(u32 val) {
-    *m_msi->msi_mask = val & ((1ull << m_msi->num_vectors()) - 1);
+    size_t nvec = min<size_t>(m_msi->num_vectors(), 32);
+    u32 vmask = nvec == 32 ? ~0u : (u32)((1ull << nvec) - 1);
+    *m_msi->msi_mask = val & vmask;
     m_msi_notify.notify(SC_ZERO_TIME);
 }
 
