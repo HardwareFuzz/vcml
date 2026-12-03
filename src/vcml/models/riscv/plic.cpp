@@ -104,7 +104,7 @@ u32 plic::read_pending(size_t regno) {
     }
 
     if (regno == 0)
-        pending |= ~1u;
+        pending &= ~1u;
 
     return pending;
 }
@@ -134,6 +134,8 @@ u32 plic::read_claim(size_t ctxno) {
 }
 
 void plic::write_priority(u32 value, size_t irqno) {
+    if (irqno == 0)
+        return;
     priority[irqno] = value;
     update();
 }
@@ -141,6 +143,8 @@ void plic::write_priority(u32 value, size_t irqno) {
 void plic::write_enabled(u32 value, size_t regno) {
     unsigned int ctxno = regno / (NIRQ / 32);
     unsigned int subno = regno % (NIRQ / 32);
+    if (subno == 0)
+        value &= ~1u;
     m_contexts[ctxno]->enabled[subno]->set(value);
     update();
 }
@@ -154,6 +158,11 @@ void plic::write_complete(u32 value, size_t ctxno) {
     unsigned int irq = value;
     if (value >= NIRQ) {
         log_warn("context %zu completes illegal irq %u", ctxno, irq);
+        return;
+    }
+
+    if (!is_enabled(irq, ctxno)) {
+        log_debug("context %zu completes disabled irq %u", ctxno, value);
         return;
     }
 
