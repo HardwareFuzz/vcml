@@ -120,10 +120,16 @@ static serial_bits decode_data_bits(u32 mr) {
 }
 
 static serial_stop decode_stop_bits(u32 mr) {
-    if (get_field<MR_SBITS>(mr) == 3)
+    switch (get_field<MR_SBITS>(mr)) {
+    case 0:
         return SERIAL_STOP_1;
-    else
+    case 1:
+        return SERIAL_STOP_1_5;
+    case 2:
         return SERIAL_STOP_2;
+    default:
+        return SERIAL_STOP_1;
+    }
 }
 
 static void clear_fifo(queue<u8>& ff) {
@@ -172,6 +178,21 @@ void cdns::write_cr(u32 val) {
         clear_fifo(m_txff);
 
     cr = (val & CR_MASK) | (cr & ~CR_MASK);
+
+    if (val & (CR_SRR | CR_SRT))
+        update_irq();
+}
+
+void cdns::update_baud() {
+    hz_t baud = clk;
+    if (mr & MR_CL)
+        baud /= 8;
+
+    hz_t divider = bdiv + 1;
+    if (brgr > 0u)
+        divider *= brgr;
+
+    serial_tx.set_baud(baud / divider);
 }
 
 void cdns::write_mr(u32 val) {
@@ -182,15 +203,7 @@ void cdns::write_mr(u32 val) {
 
     mr = (val & MR_MASK) | (mr & ~MR_MASK);
 
-    hz_t baud = clk;
-    if (mr & MR_CL)
-        baud /= 8;
-
-    hz_t divider = bdiv + 1;
-    if (brgr > 0u)
-        divider *= brgr;
-
-    serial_tx.set_baud(baud / divider);
+    update_baud();
     serial_tx.set_parity(decode_parity(mr));
     serial_tx.set_data_width(decode_data_bits(mr));
     serial_tx.set_stop_bits(decode_stop_bits(mr));
@@ -209,6 +222,16 @@ void cdns::write_idr(u32 val) {
 void cdns::write_isr(u32 val) {
     isr &= ~(val & IRQ_MASK);
     update_irq();
+}
+
+void cdns::write_brgr(u32 val) {
+    brgr = val & BRGR_BAUDGEN::MASK;
+    update_baud();
+}
+
+void cdns::write_bdiv(u32 val) {
+    bdiv = val & BDIV_BAUDDIV::MASK;
+    update_baud();
 }
 
 void cdns::write_txrx(u32 val) {
@@ -235,11 +258,12 @@ void cdns::tx_thread() {
         while (m_txff.empty())
             wait(m_txev);
 
-        do {
-            serial_tx.send(m_txff.front());
+        while (!m_txff.empty()) {
+            u8 data = m_txff.front();
             m_txff.pop();
             update_irq();
-        } while (!m_txff.empty());
+            serial_tx.send(data);
+        }
     }
 }
 
@@ -330,7 +354,7 @@ cdns::cdns(const sc_module_name& nm):
 
     brgr.sync_always();
     brgr.allow_read_write();
-    brgr.on_write_mask(BRGR_BAUDGEN::MASK);
+    brgr.on_write(&cdns::write_brgr);
 
     rtor.sync_always();
     rtor.allow_read_write();
@@ -356,7 +380,7 @@ cdns::cdns(const sc_module_name& nm):
 
     bdiv.sync_always();
     bdiv.allow_read_write();
-    bdiv.on_write_mask(BDIV_BAUDDIV::MASK);
+    bdiv.on_write(&cdns::write_bdiv);
 
     fdel.sync_always();
     fdel.allow_read_only();
@@ -382,6 +406,7 @@ cdns::~cdns() {
 void cdns::reset() {
     peripheral::reset();
 
+    m_txev.cancel();
     clear_fifo(m_rxff);
     clear_fifo(m_txff);
 

@@ -40,11 +40,14 @@ private:
     void write_ier(u32 val);
     void write_idr(u32 val);
     void write_isr(u32 val);
+    void write_brgr(u32 val);
+    void write_bdiv(u32 val);
     void write_txrx(u32 val);
 
     u32 read_txrx();
 
     void tx_thread();
+    void update_baud();
     void update_irq();
 
     virtual void serial_receive(u8 data) override;
