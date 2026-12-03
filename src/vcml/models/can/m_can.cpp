@@ -316,7 +316,7 @@ enum buf_hdr0_bits : u32 {
 
 typedef field<8, 8, u32> BUF_HDR1_MM_HI;  // message marker high
 typedef field<16, 4, u32> BUF_HDR1_DLC;   // data length code
-typedef field<23, 8, u32> BUF_HDR1_MM_LO; // message marker low
+typedef field<24, 8, u32> BUF_HDR1_MM_LO; // message marker low
 
 enum buf_hdr1_bits : u32 {
     BUF_HDR1_BRS = bit(20),
@@ -416,21 +416,26 @@ size_t m_can::get_tx_evfifo_elems() const {
     return tmp < 32 ? tmp : 32;
 }
 
-void m_can::tx_evfifo_upd_fill_lvl() {
+void m_can::tx_evfifo_upd_fill_lvl(bool added) {
     size_t nelem = get_tx_evfifo_elems();
     if (nelem == 0)
         return;
 
     u8 get_idx = txefs.get_field<TXEFS_EFGI>();
     u8 put_idx = txefs.get_field<TXEFS_EFPI>();
-    u8 fill_lvl = put_idx >= get_idx ? put_idx - get_idx
-                                     : nelem - get_idx + put_idx;
+    u8 fill_lvl;
+    if (put_idx == get_idx)
+        fill_lvl = added ? nelem : 0;
+    else if (put_idx > get_idx)
+        fill_lvl = put_idx - get_idx;
+    else
+        fill_lvl = nelem - get_idx + put_idx;
 
     txefs.set_field<TXEFS_EFFL>(fill_lvl);
 
     const u8 watermark = txefc.get_field<TXEFC_EFWM>();
     if ((watermark > 0) && (watermark <= 32) && (fill_lvl >= watermark))
-        raise_irq(IR_RF0W);
+        raise_irq(IR_TEFW);
 
     if (fill_lvl >= nelem) {
         txefs |= TXEFS_EFF;
@@ -445,15 +450,20 @@ size_t m_can::get_rx_fifo0_elems() const {
     return tmp < 64 ? tmp : 64;
 }
 
-void m_can::rx_fifo0_upd_fill_lvl() {
+void m_can::rx_fifo0_upd_fill_lvl(bool added) {
     size_t nelem = get_rx_fifo0_elems();
     if (nelem == 0)
         return;
 
     size_t get_idx = rxf0s.get_field<RXFS_FGI>();
     size_t put_idx = rxf0s.get_field<RXFS_FPI>();
-    size_t fill_lvl = put_idx >= get_idx ? put_idx - get_idx
-                                         : nelem - get_idx + put_idx;
+    size_t fill_lvl;
+    if (put_idx == get_idx)
+        fill_lvl = added ? nelem : 0;
+    else if (put_idx > get_idx)
+        fill_lvl = put_idx - get_idx;
+    else
+        fill_lvl = nelem - get_idx + put_idx;
 
     rxf0s.set_field<RXFS_FFL>(fill_lvl);
 
@@ -463,12 +473,7 @@ void m_can::rx_fifo0_upd_fill_lvl() {
 
     if (fill_lvl >= nelem) {
         rxf0s |= RXFS_FF;
-        if (rxf0c & RXFC_FOM) { // overwrite mode
-            rxf0s.set_field<RXFS_FGI>(get_idx + 1);
-            rxf0s.set_field<RXFS_FPI>(put_idx + 1);
-        } else { // blocking mode
-            raise_irq(IR_RF0F);
-        }
+        raise_irq(IR_RF0F);
     } else {
         rxf0s &= ~RXFS_FF;
     }
@@ -490,6 +495,8 @@ void m_can::write_rwd(u32 val) {
 }
 
 void m_can::write_cccr(u32 val) {
+    bool curr_cce = cccr & CCCR_CCE;
+
     cccr.set_bit<CCCR_INIT>(val & CCCR_INIT);
     cccr.set_bit<CCCR_CSR>(val & CCCR_CSR);
     if (val & CCCR_INIT) {
@@ -500,9 +507,8 @@ void m_can::write_cccr(u32 val) {
         cccr.set_bit<CCCR_CCE>(false);
     }
 
-    bool curr_cce = cccr & CCCR_CCE;
-    bool new_cce = val & CCCR_CCE;
-    if (new_cce && (new_cce != curr_cce)) {
+    bool new_cce = cccr & CCCR_CCE;
+    if (new_cce && !curr_cce) {
         hpms.reset();
         rxf0s.reset();
         rxf1s.reset();
@@ -557,6 +563,21 @@ void m_can::write_ir(u32 val) {
     if (val & IR_RF0L)
         rxf0s &= ~RXFS_RFL;
 
+    update_irq();
+}
+
+void m_can::write_ie(u32 val) {
+    ie = val;
+    update_irq();
+}
+
+void m_can::write_ils(u32 val) {
+    ils = val;
+    update_irq();
+}
+
+void m_can::write_ile(u32 val) {
+    ile = val & ILE_MASK;
     update_irq();
 }
 
@@ -670,8 +691,7 @@ u32 m_can::read_psr() {
 }
 
 void m_can::raise_irq(u32 val) {
-    u32 enabled_irqs = val & ie;
-    ir |= enabled_irqs;
+    ir |= val;
     update_irq();
 }
 
@@ -713,7 +733,7 @@ void m_can::add_txevent(const u32 tx_buf_elem_hdr[2]) {
         log_warn("failed to write txevent data to 0x%llx", addr);
 
     txefs.set_field<TXEFS_EFPI>((put_idx + 1) % nelem);
-    tx_evfifo_upd_fill_lvl();
+    tx_evfifo_upd_fill_lvl(true);
     raise_irq(IR_TEFN);
 }
 
@@ -762,7 +782,8 @@ void m_can::txthread() {
             addr += TX_BUF_ELEM_HDR_SZ;
 
             void* data = tx.data.data();
-            if (!tx.data.empty() && failed(dma.read(addr, data, tx.length())))
+            size_t tx_len = min(tx.length(), m_tx_buf_elem_data_sz);
+            if (tx_len > 0 && failed(dma.read(addr, data, tx_len)))
                 log_error("failed to read message %zu data", idx);
 
             if (test & TEST_LBCK) {
@@ -800,7 +821,11 @@ void m_can::rxthread() {
             if (rxf0s & RXFS_FF) {
                 rxf0s |= RXFS_RFL;
                 raise_irq(IR_RF0L);
-                break;
+                if (!(rxf0c & RXFC_FOM))
+                    continue;
+                size_t get_idx = rxf0s.get_field<RXFS_FGI>();
+                rxf0s.set_field<RXFS_FGI>((get_idx + 1) %
+                                          get_rx_fifo0_elems());
             }
 
             size_t put_idx = rxf0s.get_field<RXFS_FPI>();
@@ -826,23 +851,23 @@ void m_can::rxthread() {
 
             addr += RX_BUF_ELEM_HDR_SZ;
             void* data = rx.data.data();
-            size_t len = rx.data.size();
-            if (!rx.data.empty() && failed(dma.write(addr, data, len))) {
+            size_t len = min(rx.data.size(), m_rx_fifo0_elem_data_sz);
+            if (len > 0 && failed(dma.write(addr, data, len))) {
                 log_warn("DMA access failed at 0x%llx", addr);
                 break;
             }
 
-            addr += rx.data.size();
-            vector<u8> zeros(m_rx_fifo0_elem_data_sz - rx.data.size(), 0);
-            data = zeros.data();
-            len = zeros.size();
-            if (!zeros.empty() && failed(dma.write(addr, data, len))) {
-                log_warn("DMA access failed at 0x%llx", addr);
-                break;
+            addr += len;
+            if (m_rx_fifo0_elem_data_sz > len) {
+                vector<u8> zeros(m_rx_fifo0_elem_data_sz - len, 0);
+                if (failed(dma.write(addr, zeros.data(), zeros.size()))) {
+                    log_warn("DMA access failed at 0x%llx", addr);
+                    break;
+                }
             }
 
             rxf0s.set_field<RXFS_FPI>((put_idx + 1) % get_rx_fifo0_elems());
-            rx_fifo0_upd_fill_lvl();
+            rx_fifo0_upd_fill_lvl(true);
             raise_irq(IR_RF0N);
         }
     }
@@ -851,10 +876,10 @@ void m_can::rxthread() {
 m_can::m_can(const sc_module_name& nm, const range& msg_ram):
     peripheral(nm),
     m_tx_rx_enabled(false),
-    m_tx_buf_elem_data_sz(0),
-    m_rx_buf_elem_data_sz(0),
-    m_rx_fifo0_elem_data_sz(0),
-    m_rx_fifo1_elem_data_sz(0),
+    m_tx_buf_elem_data_sz(8),
+    m_rx_buf_elem_data_sz(8),
+    m_rx_fifo0_elem_data_sz(8),
+    m_rx_fifo1_elem_data_sz(8),
     m_txev("txev"),
     m_rxev("rxev"),
     crel("crel", 0x00, CREL_RESET),
@@ -970,12 +995,15 @@ m_can::m_can(const sc_module_name& nm, const range& msg_ram):
 
     ie.sync_always();
     ie.allow_read_write();
+    ie.on_write(&m_can::write_ie);
 
     ils.sync_always();
     ils.allow_read_write();
+    ils.on_write(&m_can::write_ils);
 
     ile.sync_always();
     ile.allow_read_write();
+    ile.on_write(&m_can::write_ile);
 
     gfc.sync_always();
     gfc.allow_read_write();
@@ -1087,6 +1115,13 @@ m_can::~m_can() {
 
 void m_can::reset() {
     peripheral::reset();
+    m_tx_rx_enabled = false;
+    m_tx_buf_elem_data_sz = 8;
+    m_rx_buf_elem_data_sz = 8;
+    m_rx_fifo0_elem_data_sz = 8;
+    m_rx_fifo1_elem_data_sz = 8;
+    irq0 = false;
+    irq1 = false;
 }
 
 void m_can::can_receive(const can_target_socket& socket, can_frame& rx) {

@@ -11,7 +11,7 @@
 #include "testing.h"
 
 MATCHER_P(fifo_match, n, "Equality matcher for TX event FIFO elements") {
-    return (arg[0] == n[0]) && ((arg[1] | bit(22)) == n[1]);
+    return (arg[0] == n[0]) && (((arg[1] & ~bit(23)) | bit(22)) == n[1]);
 }
 
 enum m_can_addr : u64 {
@@ -82,7 +82,7 @@ typedef field<0, 29, u32> BUF_HDR0_ID_XTD;
 typedef field<18, 11, u32> BUF_HDR0_ID_STD;
 typedef field<8, 8, u32> BUF_HDR1_MM_HI;
 typedef field<16, 4, u32> BUF_HDR1_DLC;
-typedef field<23, 8, u32> BUF_HDR1_MM_LO;
+typedef field<24, 8, u32> BUF_HDR1_MM_LO;
 typedef field<8, 5, u32> TXEFS_EFGI;
 typedef field<0, 6, u32> TXEFS_EFFL;
 typedef field<16, 6, u32> TXEFC_EFS;

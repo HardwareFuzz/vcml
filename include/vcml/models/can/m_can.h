@@ -45,10 +45,10 @@ private:
     bool is_tx_mode_queue() const;
 
     size_t get_tx_evfifo_elems() const;
-    void tx_evfifo_upd_fill_lvl();
+    void tx_evfifo_upd_fill_lvl(bool added = false);
 
     size_t get_rx_fifo0_elems() const;
-    void rx_fifo0_upd_fill_lvl();
+    void rx_fifo0_upd_fill_lvl(bool added = false);
 
     void write_dbtp(u32 val);
     void write_test(u32 val);
@@ -61,6 +61,9 @@ private:
     void write_tocv(u32 val);
     void write_tdcr(u32 val);
     void write_ir(u32 val);
+    void write_ie(u32 val);
+    void write_ils(u32 val);
+    void write_ile(u32 val);
     void write_gfc(u32 val);
     void write_sidfc(u32 val);
     void write_xidfc(u32 val);
