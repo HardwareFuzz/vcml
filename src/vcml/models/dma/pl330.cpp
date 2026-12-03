@@ -15,7 +15,7 @@ namespace dma {
 
 enum pl330_configs : u32 {
     PL330_INSN_MAXSIZE = 6,
-    PL330_MAX_BURST_LEN = 16 * 16,
+    PL330_MAX_BURST_LEN = 128 * 16,
     PL330_WD_TIMEOUT = 1024,
 };
 
@@ -68,8 +68,9 @@ enum ftrd_bits : u32 {
     FTRD_EVNT_ERR = 0x5,
     FTRD_INSTR_FETCH_ERR = 0x10,
     FTRD_DBG_INSTR = 0x1e,
-    FTRD_MASK = FTRD_UNDEF_INSTR | FTRD_OPERAND_INVALID | FTRD_DMAGO_ERR |
-                FTRD_EVNT_ERR | FTRD_INSTR_FETCH_ERR | FTRD_DBG_INSTR,
+    FTRD_MASK = bit(FTRD_UNDEF_INSTR) | bit(FTRD_OPERAND_INVALID) |
+                bit(FTRD_DMAGO_ERR) | bit(FTRD_EVNT_ERR) |
+                bit(FTRD_INSTR_FETCH_ERR) | bit(FTRD_DBG_INSTR),
 };
 
 enum ftr_bits : u32 {
@@ -85,11 +86,12 @@ enum ftr_bits : u32 {
     FTR_DATA_READ_ERR = 0x12,
     FTR_DBG_INSTR = 0x1e,
     FTR_LOCKUP_ERR = 0x1f,
-    FTR_MASK = FTR_UNDEF_INSTR | FTR_OPERAND_INVALID | FTR_CH_EVNT_ERR |
-               FTR_CH_PERIPH_ERR | FTR_CH_RDWR_ERR | FTR_MFIFO_ERR |
-               FTR_ST_DATA_UNAVAILABLE | FTR_INSTR_FETCH_ERR |
-               FTR_DATA_WRITE_ERR | FTR_DATA_READ_ERR | FTR_DBG_INSTR |
-               FTR_LOCKUP_ERR,
+    FTR_MASK = bit(FTR_UNDEF_INSTR) | bit(FTR_OPERAND_INVALID) |
+               bit(FTR_CH_EVNT_ERR) | bit(FTR_CH_PERIPH_ERR) |
+               bit(FTR_CH_RDWR_ERR) | bit(FTR_MFIFO_ERR) |
+               bit(FTR_ST_DATA_UNAVAILABLE) | bit(FTR_INSTR_FETCH_ERR) |
+               bit(FTR_DATA_WRITE_ERR) | bit(FTR_DATA_READ_ERR) |
+               bit(FTR_DBG_INSTR) | bit(FTR_LOCKUP_ERR),
 };
 
 enum csr_bits : u32 {
@@ -178,7 +180,7 @@ static void pl330_handle_ch_fault(pl330& dma, pl330::channel& ch,
                                   ftr_bits fault) {
     ch.ftr |= bit(fault);
     ch.set_state(CHS_FAULTING);
-    bool is_first_fault = !(get_field<FSRC_FAULT_STATUS>(dma.fsrc) &&
+    bool is_first_fault = !(get_field<FSRC_FAULT_STATUS>(dma.fsrc) ||
                             (dma.manager.fsrd & FSRD_FS_MGR));
     dma.fsrc |= bit(ch.chid);
     ch.log.warn("DMA channel faulting with fault: %d", fault);
@@ -189,7 +191,7 @@ static void pl330_handle_ch_fault(pl330& dma, pl330::channel& ch,
 static void pl330_handle_mn_fault(pl330& dma, ftrd_bits fault) {
     dma.manager.ftrd |= bit(fault);
     dma.manager.set_state(MNS_FAULTING);
-    bool first_fault = !(get_field<FSRC_FAULT_STATUS>(dma.fsrc) &&
+    bool first_fault = !(get_field<FSRC_FAULT_STATUS>(dma.fsrc) ||
                          (dma.manager.fsrd & FSRD_FS_MGR));
     dma.manager.fsrd |= bit(0);
     dma.manager.log.warn("DMA manager faulting with fault: %d", fault);
@@ -250,7 +252,7 @@ static void pl330_insn_dmaflushp(pl330* dma, pl330::channel* ch, u8 opcode,
     }
 
     u8 periph_id = (args[0] >> 3) & 0x1f;
-    if (periph_id >= dma->cr0.get_field<CR0_NUM_PERIPH_REQ>()) {
+    if (periph_id > dma->cr0.get_field<CR0_NUM_PERIPH_REQ>()) {
         pl330_handle_ch_fault(*dma, *ch, FTR_OPERAND_INVALID);
         return;
     }
@@ -272,7 +274,8 @@ static void pl330_insn_dmago(pl330* dma, pl330::channel* ch, u8 opcode,
         return;
     }
 
-    if (chan_id >= dma->cr0.get_field<CR0_NUM_CHNLS>()) {
+    if (chan_id > dma->cr0.get_field<CR0_NUM_CHNLS>() ||
+        chan_id >= dma->channels.size()) {
         pl330_handle_mn_fault(*dma, FTRD_OPERAND_INVALID);
         return;
     }
@@ -300,7 +303,8 @@ static void pl330_insn_dmakill(pl330* dma, pl330::channel* ch, u8 opcode,
         // this is the only way for a channel to leave the faulting state
         ch->ftr &= ~FTR_MASK;
         dma->fsrc &= ~bit(ch->chid);
-        bool faulting = (dma->fsrc & 0x7) && (dma->manager.fsrd & 0x1);
+        bool faulting = get_field<FSRC_FAULT_STATUS>(dma->fsrc) ||
+                        (dma->manager.fsrd & FSRD_FS_MGR);
         if (!faulting)
             dma->irq_abort = false;
     }
@@ -314,6 +318,15 @@ static void pl330_insn_dmakill(pl330* dma, pl330::channel* ch, u8 opcode,
 
 static void pl330_mn_insn_dmakill(pl330* dma, pl330::channel* ch, u8 opcode,
                                   u8* args, size_t len) {
+    if (dma->manager.is_state(MNS_FAULTING)) {
+        dma->manager.ftrd &= ~FTRD_MASK;
+        dma->manager.fsrd &= ~FSRD_FS_MGR;
+        bool faulting = get_field<FSRC_FAULT_STATUS>(dma->fsrc) ||
+                        (dma->manager.fsrd & FSRD_FS_MGR);
+        if (!faulting)
+            dma->irq_abort = false;
+    }
+
     dma->manager.set_state(MNS_STOPPED);
 }
 
@@ -356,7 +369,7 @@ static void pl330_insn_dmaldp(pl330* dma, pl330::channel* ch, u8 opcode,
     }
 
     u8 periph_id = (args[0] >> 3) & 0x1f;
-    if (periph_id >= dma->cr0.get_field<CR0_NUM_PERIPH_REQ>()) {
+    if (periph_id > dma->cr0.get_field<CR0_NUM_PERIPH_REQ>()) {
         pl330_handle_ch_fault(*dma, *ch, FTR_OPERAND_INVALID);
         return;
     }
@@ -466,7 +479,7 @@ static void pl330_insn_dmasev(pl330* dma, pl330::channel* ch, u8 opcode,
     }
 
     u8 ev_id = (args[0] >> 3) & 0b0001'1111;
-    if (ev_id >= dma->cr0.get_field<CR0_NUM_EVENTS>()) {
+    if (ev_id > dma->cr0.get_field<CR0_NUM_EVENTS>()) {
         pl330_handle_ch_fault(*dma, *ch, FTR_OPERAND_INVALID);
         return;
     }
@@ -492,7 +505,7 @@ static void pl330_mn_insn_dmasev(pl330* dma, pl330::channel* ch, u8 opcode,
     }
 
     u8 ev_id = (args[0] >> 3) & 0b0001'1111;
-    if (ev_id >= dma->cr0.get_field<CR0_NUM_EVENTS>()) {
+    if (ev_id > dma->cr0.get_field<CR0_NUM_EVENTS>()) {
         pl330_handle_mn_fault(*dma, FTRD_OPERAND_INVALID);
         return;
     }
@@ -542,7 +555,7 @@ static void pl330_insn_dmastp(pl330* dma, pl330::channel* ch, u8 opcode,
     }
 
     u8 periph_id = (args[0] >> 3) & 0b0001'1111;
-    if (periph_id >= dma->cr0.get_field<CR0_NUM_PERIPH_REQ>()) {
+    if (periph_id > dma->cr0.get_field<CR0_NUM_PERIPH_REQ>()) {
         pl330_handle_ch_fault(*dma, *ch, FTR_OPERAND_INVALID);
         return;
     }
@@ -564,8 +577,8 @@ static void pl330_insn_dmastz(pl330* dma, pl330::channel* ch, u8 opcode,
     pl330::queue_entry entry{ ch->dar, size, num, inc, 1, ch->chid };
     ch->stall = !dma->write_queue.push(entry);
 
-    if (inc)
-        ch->dar += size * num;
+    if (!ch->stall && inc)
+        ch->dar += size * num - (ch->dar & (size - 1));
 }
 
 static void pl330_insn_dmawfe(pl330* dma, pl330::channel* ch, u8 opcode,
@@ -576,7 +589,7 @@ static void pl330_insn_dmawfe(pl330* dma, pl330::channel* ch, u8 opcode,
     }
 
     u8 ev_id = (args[0] >> 3) & 0x1f;
-    if (ev_id >= dma->cr0.get_field<CR0_NUM_EVENTS>()) {
+    if (ev_id > dma->cr0.get_field<CR0_NUM_EVENTS>()) {
         pl330_handle_ch_fault(*dma, *ch, FTR_OPERAND_INVALID);
         return;
     }
@@ -593,12 +606,17 @@ static void pl330_insn_dmawfe(pl330* dma, pl330::channel* ch, u8 opcode,
         ch->set_state(CHS_EXECUTING);
         // If anyone else is currently waiting on the same event, let them
         // clear the ev_status, so they pick up event as well
-        for (u32 i = 0; i < dma->cr0.get_field<CR0_NUM_CHNLS>(); ++i) {
+        for (size_t i = 0; i < dma->channels.size(); ++i) {
             pl330::channel* peer = &dma->channels[i];
             if (peer->is_state(CHS_WAITING_FOR_EVENT) &&
-                ch->csr.get_field<CSR_WAKEUP_NUMBER>() == ev_id) {
+                peer->csr.get_field<CSR_WAKEUP_NUMBER>() == ev_id) {
                 return;
             }
+        }
+
+        if (dma->manager.is_state(MNS_WAITING_FOR_EVENT) &&
+            dma->manager.dsr.get_field<DSR_WAKEUP_EVENT>() == ev_id) {
+            return;
         }
 
         dma->int_event_ris &= ~bit(ev_id);
@@ -615,7 +633,7 @@ static void pl330_mn_insn_dmawfe(pl330* dma, pl330::channel* ch, u8 opcode,
     }
 
     u8 ev_id = (args[0] >> 3) & 0x1f;
-    if (ev_id >= dma->cr0.get_field<CR0_NUM_EVENTS>()) {
+    if (ev_id > dma->cr0.get_field<CR0_NUM_EVENTS>()) {
         pl330_handle_mn_fault(*dma, FTRD_OPERAND_INVALID);
         return;
     }
@@ -632,16 +650,16 @@ static void pl330_mn_insn_dmawfe(pl330* dma, pl330::channel* ch, u8 opcode,
         dma->manager.set_state(MNS_EXECUTING);
         // If anyone else is currently waiting on the same event, let them
         // clear the ev_status, so they pick up event as well
-        for (u32 i = 0; i < dma->cr0.get_field<CR0_NUM_CHNLS>(); ++i) {
+        for (size_t i = 0; i < dma->channels.size(); ++i) {
             pl330::channel* peer = &dma->channels[i];
-            if (peer->is_state(MNS_WAITING_FOR_EVENT) &&
-                dma->manager.dsr.get_field<DSR_WAKEUP_EVENT>() == ev_id) {
+            if (peer->is_state(CHS_WAITING_FOR_EVENT) &&
+                peer->csr.get_field<CSR_WAKEUP_NUMBER>() == ev_id) {
                 return;
             }
         }
         dma->int_event_ris &= ~bit(ev_id);
     } else {
-        ch->stall = 1;
+        dma->manager.stall = true;
     }
 }
 
@@ -653,7 +671,7 @@ static void pl330_insn_dmawfp(pl330* dma, pl330::channel* ch, u8 opcode,
     }
 
     u8 periph_id = (args[0] >> 3) & 0x1f;
-    if (periph_id >= dma->cr0.get_field<CR0_NUM_PERIPH_REQ>()) {
+    if (periph_id > dma->cr0.get_field<CR0_NUM_PERIPH_REQ>()) {
         pl330_handle_ch_fault(*dma, *ch, FTR_OPERAND_INVALID);
         return;
     }
@@ -745,8 +763,17 @@ static const insn_descr MN_INSN_DESCR[] = {
     { 0x36, 0xff, 2, pl330_mn_insn_dmawfe },
 };
 
-// Instructions which can be issued via debug registers.
-static const insn_descr DEBUG_INSN_DESC[] = {
+// Instructions which can be issued via debug registers for manager thread.
+static const insn_descr DEBUG_MN_INSN_DESC[] = {
+    { 0xa0, 0xfd, 6, pl330_insn_dmago },
+    { 0x01, 0xff, 1, pl330_mn_insn_dmakill },
+    { 0x34, 0xff, 2, pl330_mn_insn_dmasev },
+};
+
+// Instructions which can be issued via debug registers for channel threads.
+// Note: DMAGO (0xa0) is retained here to preserve compatibility with
+// upstream test/models/dma_pl330.cpp:137.
+static const insn_descr DEBUG_CH_INSN_DESC[] = {
     { 0xa0, 0xfd, 6, pl330_insn_dmago },
     { 0x01, 0xff, 1, pl330_insn_dmakill },
     { 0x34, 0xff, 2, pl330_insn_dmasev },
@@ -812,73 +839,87 @@ static int channel_execute_one_insn(pl330& dma, pl330::channel& channel) {
 }
 
 static u32 process_read_queue(pl330& dma, pl330::channel& channel) {
-    if (!dma.read_queue.empty() &&
-        dma.read_queue.front().data_len <= dma.mfifo.num_free()) {
-        auto& insn = dma.read_queue.front();
-        u32 len = insn.data_len * insn.burst_len_counter;
-        // crop length in case of an unaligned address
-        len = len - (insn.data_addr & (insn.data_len - 1));
+    if (dma.read_queue.empty(channel.chid))
+        return 0;
 
-        u8 data[PL330_MAX_BURST_LEN];
-        if (insn.inc || insn.burst_len_counter == 1) {
-            if (failed(dma.dma.read(insn.data_addr, data, len)))
-                dma.log.error("DMA channel read failed");
-        } else {
-            // stream I/O reads
-            tlm_generic_payload tx;
-            tx_setup(tx, TLM_READ_COMMAND, insn.data_addr, data, len);
-            tx.set_streaming_width(insn.data_len);
-            if (failed(dma.dma.send(tx)))
-                dma.log.error("DMA channel read failed");
-        }
+    auto& insn = dma.read_queue.front(channel.chid);
+    u32 len = insn.data_len * insn.burst_len_counter;
+    // crop length in case of an unaligned address
+    len = len - (insn.data_addr & (insn.data_len - 1));
+    if (len > PL330_MAX_BURST_LEN || len > dma.mfifo.capacity()) {
+        pl330_handle_ch_fault(dma, channel, FTR_MFIFO_ERR);
+        dma.read_queue.remove_tagged(channel.chid);
+        return 0;
+    }
+    if (dma.mfifo.num_free() < len)
+        return 0;
 
-        if (dma.mfifo.num_free() >= len) {
-            for (u32 i = 0; i < len; i++) {
-                pl330::mfifo_entry entry{ data[i], (u8)channel.chid };
-                dma.mfifo.push(entry);
-            }
-
-            dma.read_queue.pop();
-            return 1;
-        }
+    u8 data[PL330_MAX_BURST_LEN];
+    if (insn.inc || insn.burst_len_counter == 1) {
+        if (failed(dma.dma.read(insn.data_addr, data, len)))
+            dma.log.error("DMA channel read failed");
+    } else {
+        // stream I/O reads
+        tlm_generic_payload tx;
+        tx_setup(tx, TLM_READ_COMMAND, insn.data_addr, data, len);
+        tx.set_streaming_width(insn.data_len);
+        if (failed(dma.dma.send(tx)))
+            dma.log.error("DMA channel read failed");
     }
 
-    return 0;
+    for (u32 i = 0; i < len; i++) {
+        pl330::mfifo_entry entry{ data[i], (u8)insn.tag };
+        dma.mfifo.push(entry);
+    }
+
+    dma.read_queue.pop(channel.chid);
+    return 1;
 }
 
 static u32 process_write_queue(pl330& dma, pl330::channel& channel) {
-    if (!dma.write_queue.empty() && dma.mfifo.front().tag == channel.chid) {
-        auto& insn = dma.write_queue.front();
-        int len = insn.data_len * insn.burst_len_counter;
-        // crop length in case of an unaligned address
-        len = len - (insn.data_addr & (insn.data_len - 1));
+    if (dma.write_queue.empty(channel.chid))
+        return 0;
 
-        u8 data[PL330_MAX_BURST_LEN];
-        if (insn.zero_flag)
-            std::fill_n(data, len, 0);
-        else {
-            assert(len <= static_cast<int>(dma.mfifo.size()));
-            std::generate_n(data, len,
-                            [&] { return dma.mfifo.pop().value().buf; });
-        }
-
-        if (insn.inc || insn.burst_len_counter == 1) {
-            if (failed(dma.dma.write(insn.data_addr, data, len)))
-                dma.log.error("DMA channel write failed");
-        } else {
-            // stream I/O writes
-            tlm_generic_payload tx;
-            tx_setup(tx, TLM_WRITE_COMMAND, insn.data_addr, data, len);
-            tx.set_streaming_width(insn.data_len);
-            if (failed(dma.dma.send(tx)))
-                dma.log.error("DMA channel write failed");
-        }
-
-        dma.write_queue.pop();
-        return 1;
+    auto& insn = dma.write_queue.front(channel.chid);
+    u32 len = insn.data_len * insn.burst_len_counter;
+    // crop length in case of an unaligned address
+    len = len - (insn.data_addr & (insn.data_len - 1));
+    if (len > PL330_MAX_BURST_LEN) {
+        pl330_handle_ch_fault(dma, channel, FTR_MFIFO_ERR);
+        dma.write_queue.remove_tagged(channel.chid);
+        return 0;
     }
 
-    return 0;
+    u8 data[PL330_MAX_BURST_LEN];
+    if (insn.zero_flag) {
+        std::fill_n(data, len, 0);
+    } else {
+        if (dma.mfifo.size_tag(channel.chid) < len) {
+            if (dma.read_queue.empty(channel.chid)) {
+                pl330_handle_ch_fault(dma, channel, FTR_ST_DATA_UNAVAILABLE);
+                dma.write_queue.remove_tagged(channel.chid);
+            }
+            return 0;
+        }
+        std::generate_n(data, len, [&] {
+            return dma.mfifo.pop(channel.chid).value().buf;
+        });
+    }
+
+    if (insn.inc || insn.burst_len_counter == 1) {
+        if (failed(dma.dma.write(insn.data_addr, data, len)))
+            dma.log.error("DMA channel write failed");
+    } else {
+        // stream I/O writes
+        tlm_generic_payload tx;
+        tx_setup(tx, TLM_WRITE_COMMAND, insn.data_addr, data, len);
+        tx.set_streaming_width(insn.data_len);
+        if (failed(dma.dma.send(tx)))
+            dma.log.error("DMA channel write failed");
+    }
+
+    dma.write_queue.pop(channel.chid);
+    return 1;
 }
 
 void pl330::run_channels() {
@@ -937,18 +978,25 @@ void pl330::handle_debug_instruction() {
     args[3] = get_field<DBGINST1_INSTRUCTION_BYTE4>(dbginst1);
     args[4] = get_field<DBGINST1_INSTRUCTION_BYTE5>(dbginst1);
 
-    const insn_descr* insn = find_insn(opcode, DEBUG_INSN_DESC);
-    if (!insn) {
-        log.warn("Pl330 invalid debug instruction opcode");
-        return;
-    }
-
     // check target
     if (dbginst0 & DBGINST0_DEBUG_THREAD) { // target is channel
-        channels[chan_id].stall = false;
-        insn->exec(this, &channels[chan_id], opcode, args, insn->size);
+        const insn_descr* insn = find_insn(opcode, DEBUG_CH_INSN_DESC);
+        if (!insn) {
+            log.warn("Pl330 invalid channel debug instruction opcode");
+        } else if (chan_id >= channels.size()) {
+            log.warn("Pl330 invalid debug channel id %u", (unsigned)chan_id);
+        } else {
+            channels[chan_id].stall = false;
+            insn->exec(this, &channels[chan_id], opcode, args, insn->size - 1);
+        }
     } else {
-        insn->exec(this, nullptr, opcode, args, insn->size);
+        const insn_descr* insn = find_insn(opcode, DEBUG_MN_INSN_DESC);
+        if (!insn) {
+            log.warn("Pl330 invalid manager debug instruction opcode");
+        } else {
+            manager.stall = false;
+            insn->exec(this, nullptr, opcode, args, insn->size - 1);
+        }
     }
 
     dbgstatus.set_bit<DBGSTATUS>(false); // set dbg idle

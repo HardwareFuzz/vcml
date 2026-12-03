@@ -63,19 +63,29 @@ private:
         const T& front() const { return m_queues.at(m_tags.front()).front(); }
         T& front() { return m_queues.at(m_tags.front()).front(); }
 
+        const T& front(int tag) const { return m_queues.at(tag).front(); }
+        T& front(int tag) { return m_queues.at(tag).front(); }
+
         std::optional<T> pop(int tag) {
-            if (m_queues[tag].empty())
+            auto it = m_queues.find(tag);
+            if (it == m_queues.end() || it->second.empty())
                 return std::nullopt;
 
-            T item = m_queues[tag].front();
-            m_queues[tag].pop_front();
-            m_tags.erase(std::find(m_tags.begin(), m_tags.end(), tag));
+            T item = it->second.front();
+            it->second.pop_front();
+            auto tag_it = std::find(m_tags.begin(), m_tags.end(), tag);
+            if (tag_it != m_tags.end())
+                m_tags.erase(tag_it);
             m_current_sum--;
             return std::make_optional(item);
         }
 
         void clear(int tag) {
-            m_queues[tag].clear();
+            auto it = m_queues.find(tag);
+            if (it != m_queues.end()) {
+                m_current_sum -= it->second.size();
+                it->second.clear();
+            }
             m_tags.erase(std::remove(m_tags.begin(), m_tags.end(), tag),
                          m_tags.end());
         }
@@ -85,16 +95,24 @@ private:
         void clear() {
             m_queues.clear();
             m_tags.clear();
+            m_current_sum = 0;
         }
 
         void reset() { clear(); }
 
         bool empty() const { return m_tags.empty(); }
-        bool empty(int tag) const { return m_queues.at(tag).empty(); }
+        bool empty(int tag) const {
+            auto it = m_queues.find(tag);
+            return it == m_queues.end() || it->second.empty();
+        }
 
         size_t size() const { return m_tags.size(); }
+        size_t capacity() const { return m_max_sum; }
         size_t num_free() const { return m_max_sum - m_current_sum; }
-        size_t size_tag(int tag) const { return m_queues[tag].size(); }
+        size_t size_tag(int tag) const {
+            auto it = m_queues.find(tag);
+            return it == m_queues.end() ? 0 : it->second.size();
+        }
 
     private:
         std::unordered_map<int, std::deque<T>> m_queues;
@@ -142,8 +160,10 @@ public:
         u32 watchdog_timer;
 
         bool is_state(u8 state) const { return get_state() == state; }
-        u32 get_state() const { return csr & 0x7; }
-        void set_state(u32 new_state) { csr = (csr & ~0x7) | new_state; }
+        u32 get_state() const { return csr & 0xf; }
+        void set_state(u32 new_state) {
+            csr = (csr & ~0xfu) | (new_state & 0xfu);
+        }
 
         channel(const sc_module_name& nm, u32 tag);
         virtual ~channel() = default;
@@ -162,8 +182,10 @@ public:
         u32 watchdog_timer;
 
         bool is_state(u8 state) const { return (get_state() == state); }
-        u32 get_state() const { return dsr & 0x7; }
-        void set_state(u32 new_state) { dsr = (dsr & ~0x7) | new_state; }
+        u32 get_state() const { return dsr & 0xf; }
+        void set_state(u32 new_state) {
+            dsr = (dsr & ~0xfu) | (new_state & 0xfu);
+        }
 
         virtual ~manager() = default;
         VCML_KIND(dma::pl330::manager);
