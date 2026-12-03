@@ -27,8 +27,6 @@ class pl190vic : public peripheral
 {
 private:
     u32 m_ext_irq;
-    u32 m_current_irq;
-    bool m_vect_int;
 
     void update();
 

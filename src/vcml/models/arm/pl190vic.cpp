@@ -24,18 +24,21 @@ void pl190vic::update() {
     for (auto fiq : fiq_out)
         fiq.second->write(fiqs != 0u);
 
+    bool found = false;
     for (unsigned int l = 0; l < vctrl.count(); l++) {
         if (vctrl[l] & VCTRL_ENABLED) {
             u32 source = vctrl[l] & VCTRL_SOURCE_M;
-            u32 srcmsk = 1 << source;
+            u32 srcmsk = 1u << source;
             if (irqs & srcmsk) {
                 addr = vaddr[l];
-                m_current_irq = source;
-                m_vect_int = true;
+                found = true;
                 break;
             }
         }
     }
+
+    if (!found)
+        addr = defa;
 }
 
 void pl190vic::write_ints(u32 val) {
@@ -64,22 +67,18 @@ void pl190vic::write_sicr(u32 val) {
 }
 
 void pl190vic::write_addr(u32 val) {
-    if (m_vect_int) { // write indicates EOI, value not important
-        inte &= ~(1 << m_current_irq);
-        m_vect_int = false;
-        update();
-    }
+    // Writing VICVectAddr signals EOI and must not clear VICIntEnable (inte).
+    update();
 }
 
 void pl190vic::write_vctrl(u32 val, size_t idx) {
     vctrl[idx] = val & VCTRL_M;
+    update();
 }
 
 pl190vic::pl190vic(const sc_module_name& nm):
     peripheral(nm),
     m_ext_irq(0),
-    m_current_irq(0xff),
-    m_vect_int(false),
     irqs("irqs", 0x000),
     fiqs("fiqs", 0x004),
     risr("risr", 0x008),
@@ -124,8 +123,16 @@ pl190vic::pl190vic(const sc_module_name& nm):
     addr.on_write(&pl190vic::write_addr);
 
     defa.allow_read_write();
+    defa.on_write([&](u32 val) {
+        defa = val;
+        update();
+    });
 
     vaddr.allow_read_write();
+    vaddr.on_write([&](u32 val, size_t idx) {
+        vaddr[idx] = val;
+        update();
+    });
 
     vctrl.allow_read_write();
     vctrl.on_write(&pl190vic::write_vctrl);
@@ -139,16 +146,26 @@ pl190vic::~pl190vic() {
 }
 
 void pl190vic::reset() {
+    peripheral::reset();
+
+    m_ext_irq = 0;
+    for (auto& kv : irq_in) {
+        if (kv.second->read())
+            m_ext_irq |= 1u << kv.first;
+    }
+
     for (unsigned int i = 0; i < pid.count(); i++)
         pid[i] = (AMBA_PID >> (i * 8)) & 0xff;
 
     for (unsigned int i = 0; i < cid.count(); i++)
         cid[i] = (AMBA_CID >> (i * 8)) & 0xff;
+
+    update();
 }
 
 void pl190vic::gpio_notify(const gpio_target_socket& socket) {
     unsigned int nirq = irq_in.index_of(socket);
-    const u32 mask = 1 << nirq;
+    const u32 mask = 1u << nirq;
 
     if (socket.read()) {
         m_ext_irq |= mask;
