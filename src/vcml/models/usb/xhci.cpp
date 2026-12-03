@@ -321,12 +321,12 @@ enum slot_state : u32 {
 struct slot_context {
     u32 dwords[4];
 
-    using DW0_ENTRIES = field<27, 4, u32>;
+    using DW0_ENTRIES = field<27, 5, u32>;
     using DW1_PORTNO = field<16, 8, u32>;
     using DW1_MAX_EXIT_LATENCY = field<0, 16, u32>;
     using DW2_INTR = field<22, 10, u32>;
     using DW3_DEVADDR = field<0, 8, u32>;
-    using DW3_STATE = field<27, 4, u32>;
+    using DW3_STATE = field<27, 5, u32>;
 
     constexpr u32 entries() const { return get_field<DW0_ENTRIES>(dwords[0]); }
     constexpr u32 portno() const { return get_field<DW1_PORTNO>(dwords[1]); }
@@ -404,7 +404,8 @@ struct ep_context {
     }
 
     constexpr u32 interval() const {
-        return 1 << get_field<DW0_INTERVAL>(dwords[0]);
+        u32 val = get_field<DW0_INTERVAL>(dwords[0]);
+        return 1u << (val > 15u ? 15u : val);
     }
 
     constexpr u32 max_psize() const {
@@ -933,14 +934,19 @@ void xhci::write_doorbell(u32 val, size_t idx) {
     }
 
     u32 slotid = idx;
-    u32 epid = (val & 0xff) - 1;
-
-    log_debug("doorbell slot%u.ep%u", slotid, epid);
-
-    if (epid >= 32) {
-        log_error("invalid endpoint: %u", epid);
+    u32 dci = val & 0xff;
+    if (slotid >= num_slots) {
+        log_error("invalid slot: %u", slotid);
         return;
     }
+
+    if (dci < 1 || dci > 31) {
+        log_error("invalid endpoint dci: %u", dci);
+        return;
+    }
+
+    u32 epid = dci - 1;
+    log_debug("doorbell slot%u.ep%u", slotid, epid);
 
     kick_endpoint(slotid, epid);
 }
@@ -1082,7 +1088,10 @@ void xhci::send_port_event(size_t intr, u32 ccode, u64 portid) {
 u32 xhci::handle_transmit(u32 slotid, u32 epid, trb& cmd) {
     auto slot = m_slots + slotid;
     auto ep = slot->endpoints + epid;
-    VCML_ERROR_ON(ep->state != EP_RUNNING, "ep%u not running", epid);
+    if (ep->state != EP_RUNNING) {
+        log_warn("slot%u.ep%u not running", slotid, epid);
+        return TRB_CC_CONTEXT_STATE_ERROR;
+    }
 
     bool dirin = (epid & 1) == 0;
     if (epid == 0)
@@ -1129,7 +1138,7 @@ void xhci::schedule_transfers() {
     for (size_t i = 1; i < num_slots; i++) {
         auto slot = m_slots + i;
         if (slot->enabled) {
-            for (size_t j = 0; j < 32; j++) {
+            for (size_t j = 0; j < 31; j++) {
                 auto ep = slot->endpoints + j;
                 if (ep->state == EP_RUNNING && ep->kicked &&
                     ep->mfindex > mfindex) {
@@ -1141,11 +1150,11 @@ void xhci::schedule_transfers() {
 }
 
 bool xhci::get_transfer(u32& slotid, u32& epid) {
-    u32 mfindex = get_mfindex();
+    u64 mfindex = get_mfindex();
     for (size_t i = 1; i < num_slots; i++) {
         auto slot = m_slots + i;
         if (slot->enabled) {
-            for (size_t j = 0; j < 32; j++) {
+            for (size_t j = 0; j < 31; j++) {
                 auto ep = slot->endpoints + j;
                 if (ep->state == EP_RUNNING && ep->kicked &&
                     ep->mfindex <= mfindex) {
@@ -1165,11 +1174,14 @@ void xhci::run_transfer(u32 slotid, u32 epid) {
     auto* slot = m_slots + slotid;
     auto* ep = slot->endpoints + epid;
 
-    if (!slot->enabled) {
-        log_warn("slot%u is not enabled", slotid);
+    if (!slot->enabled || !slot->addressed) {
+        log_warn("slot%u is not enabled or addressed", slotid);
         return;
     }
 
+    constexpr size_t MAX_LINK_TRBS = 64;
+    size_t link_count = 0;
+    set<pair<u64, bool>> seen_trbs;
     u32 edtla = 0;
     while (ep->state == EP_RUNNING) {
         trb request;
@@ -1186,7 +1198,23 @@ void xhci::run_transfer(u32 slotid, u32 epid) {
         if (ccs != ep->tr.ccs)
             return;
 
+        if (!seen_trbs.insert({ dequeue, ep->tr.ccs }).second) {
+            log_warn("transfer ring cycle at 0x%llx for slot%u.ep%u", dequeue,
+                     slotid, epid);
+            update_endpoint(slotid, epid, EP_ERROR);
+            send_tr_event(slot->intr, TRB_CC_TRB_ERROR, slotid, epid, dequeue);
+            return;
+        }
+
         if (get_trb_type(request) == TRB_LINK) {
+            if (++link_count > MAX_LINK_TRBS) {
+                log_warn("transfer ring link loop at 0x%llx for slot%u.ep%u",
+                         dequeue, slotid, epid);
+                update_endpoint(slotid, epid, EP_ERROR);
+                send_tr_event(slot->intr, TRB_CC_TRB_ERROR, slotid, epid,
+                              dequeue);
+                return;
+            }
             ep->tr.dequeue = request.parameter;
             if (request.control & TRB_TC)
                 ep->tr.ccs = !ep->tr.ccs;
@@ -1204,6 +1232,10 @@ void xhci::run_transfer(u32 slotid, u32 epid) {
 
         switch (type) {
         case TRB_TR_SETUP: {
+            if (epid != 0) {
+                code = TRB_CC_TRB_ERROR;
+                break;
+            }
             auto packet = usb_packet_setup(slotid, &request.parameter, 8);
             usb_out[slot->port].send(packet);
             code = usb_packet_ccode(packet);
@@ -1211,11 +1243,19 @@ void xhci::run_transfer(u32 slotid, u32 epid) {
         }
 
         case TRB_TR_DATA: {
+            if (epid != 0) {
+                code = TRB_CC_TRB_ERROR;
+                break;
+            }
             code = handle_transmit(slotid, 0, request);
             break;
         }
 
         case TRB_TR_STATUS: {
+            if (epid != 0) {
+                code = TRB_CC_TRB_ERROR;
+                break;
+            }
             if (request.control & TRB_DIR) {
                 auto packet = usb_packet_in(slotid, 0, nullptr, 0);
                 usb_out[slot->port].send(packet);
@@ -1324,7 +1364,7 @@ u32 xhci::enable_endpoint(u32 slotid, u32 epid, u64 context, u64 input) {
 u32 xhci::update_endpoint(u32 slotid, u32 epid, u32 newstate) {
     VCML_ERROR_ON(slotid < 1 || slotid >= num_slots, "invalid slot: %u",
                   slotid);
-    VCML_ERROR_ON(epid > 31, "invalid endpoint id: %u", epid);
+    VCML_ERROR_ON(epid >= 31, "invalid endpoint id: %u", epid);
     auto ep = m_slots[slotid].endpoints + epid;
 
     ep_context epctx;
@@ -1530,7 +1570,7 @@ u32 xhci::cmd_configure_endpoint(trb& cmd, u32& slotid) {
     log_debug(" ictx: 0x%llx [%08x %08x]", ictx_addr, ictx.dcf, ictx.acf);
 
     if (cmd.control & TRB_DC) {
-        for (u32 i = 1; i < 32; i++) {
+        for (u32 i = 1; i < 31; i++) {
             if (slot->endpoints[i].state == EP_DISABLED)
                 continue;
             u32 res = update_endpoint(slotid, i, EP_DISABLED);
@@ -1553,7 +1593,7 @@ u32 xhci::cmd_configure_endpoint(trb& cmd, u32& slotid) {
         return TRB_CC_TRB_ERROR;
     }
 
-    for (u32 i = 1; i < 32; i++) {
+    for (u32 i = 1; i < 31; i++) {
         bool a = ictx.acf & bit(i + 1);
         bool d = ictx.dcf & bit(i + 1);
         auto ep = slot->endpoints + i;
@@ -1729,8 +1769,11 @@ u32 xhci::cmd_set_tr_dequeue_pointer(trb& cmd, u32& slotid) {
     if (epid < 1 || epid > 31)
         return TRB_CC_TRB_ERROR;
 
+    if (!slot->addressed)
+        return TRB_CC_CONTEXT_STATE_ERROR;
+
     auto ep = slot->endpoints + epid - 1;
-    if (ep->state == EP_RUNNING)
+    if (ep->state != EP_STOPPED && ep->state != EP_ERROR)
         return TRB_CC_CONTEXT_STATE_ERROR;
 
     u64 addr = cmd.parameter & bitmask(60, 4);
@@ -1760,7 +1803,7 @@ u32 xhci::cmd_reset_device(trb& cmd, u32& slotid) {
 
     usb_out[slot->port].reset_device();
 
-    for (u32 epid = 1; epid < 32; epid++) {
+    for (u32 epid = 1; epid < 31; epid++) {
         if (slot->endpoints[epid].state != EP_DISABLED)
             update_endpoint(slotid, epid, EP_DISABLED);
     }
@@ -1784,6 +1827,9 @@ u32 xhci::cmd_reset_device(trb& cmd, u32& slotid) {
 }
 
 bool xhci::fetch_command(trb& cmd, u64& addr) {
+    constexpr size_t MAX_LINK_TRBS = 64;
+    size_t link_count = 0;
+    set<pair<u64, bool>> seen_links;
     while (true) {
         trb temp;
         u64 dequeue = m_cmdring.dequeue;
@@ -1797,6 +1843,13 @@ bool xhci::fetch_command(trb& cmd, u64& addr) {
             return false;
 
         if (get_trb_type(temp) == TRB_LINK) {
+            if (++link_count > MAX_LINK_TRBS ||
+                !seen_links.insert({ dequeue, m_cmdring.ccs }).second) {
+                log_warn("command ring link loop at 0x%llx", dequeue);
+                crcrlo &= ~CRCR_CRR;
+                send_cc_event(0, TRB_CC_TRB_ERROR, 0, dequeue);
+                return false;
+            }
             m_cmdring.dequeue = temp.parameter;
             if (temp.control & TRB_TC)
                 m_cmdring.ccs = !m_cmdring.ccs;
@@ -1861,6 +1914,7 @@ void xhci::command_thread() {
 
         trb cmd;
         u64 addr;
+        set<pair<u64, bool>> seen_cmds;
 
         while (xhci_running(usbsts) && cmdring_running(crcrlo)) {
             if (crcrlo & (CRCR_CA | CRCR_CS)) {
@@ -1873,6 +1927,13 @@ void xhci::command_thread() {
 
             if (!fetch_command(cmd, addr))
                 break;
+
+            if (!seen_cmds.insert({ addr, m_cmdring.ccs }).second) {
+                log_warn("command ring cycle at 0x%llx", addr);
+                crcrlo &= ~CRCR_CRR;
+                send_cc_event(0, TRB_CC_TRB_ERROR, 0, addr);
+                break;
+            }
 
             execute_command(cmd, addr);
         }
