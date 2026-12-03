@@ -895,7 +895,7 @@ public:
         EXPECT_TRUE(irq[PACKED]);
         ack(PACKED);
 
-        ring.set_driver_event(ring.EVENT_DESC, 6);
+        ring.set_driver_event(ring.EVENT_DESC, bit(15) | 6);
         ring.add({ in, output(4) });
         kick(PACKED, 0);
         EXPECT_TRUE(ring.pop_used(id, len, 2));

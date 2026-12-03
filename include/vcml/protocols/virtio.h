@@ -186,6 +186,8 @@ struct vq_message {
     virtio_status status;
 
     u32 index;
+    u16 id = 0;
+    u32 used_descs = 1;
 
     struct vq_buffer {
         u64 addr;
@@ -264,12 +266,12 @@ size_t vq_message::copy_in(T& data, size_t offset) {
 
 template <typename T>
 size_t vq_message::copy_out(const vector<T>& data, size_t offset) {
-    return copy_out(data.data(), data.size(), offset);
+    return copy_out(data.data(), data.size() * sizeof(T), offset);
 }
 
 template <typename T>
 size_t vq_message::copy_in(vector<T>& data, size_t offset) {
-    return copy_in(data.data(), data.size(), offset);
+    return copy_in(data.data(), data.size() * sizeof(T), offset);
 }
 
 template <>
@@ -446,12 +448,6 @@ private:
         bool is_used(bool wrap_counter) const {
             return flags & F_PACKED_USED ? wrap_counter : !wrap_counter;
         }
-
-        void mark_used(bool wrap_counter) {
-            flags &= ~F_PACKED_USED;
-            if (wrap_counter)
-                flags |= F_PACKED_USED;
-        }
     };
 
     struct vq_event {
@@ -462,18 +458,26 @@ private:
             F_EVENT_ENABLE = 0,
             F_EVENT_DISABLE = 1,
             F_EVENT_DESC = 2,
+            F_EVENT_MASK = 3,
         };
 
-        bool should_notify(u32 index) const {
-            switch (flags) {
+        bool is_desc_event() const {
+            return (flags & F_EVENT_MASK) == F_EVENT_DESC;
+        }
+
+        bool should_notify(u32 index, bool wrap) const {
+            switch (flags & F_EVENT_MASK) {
             case F_EVENT_ENABLE:
                 return true;
             case F_EVENT_DISABLE:
                 return false;
-            case F_EVENT_DESC:
-                return index == off_wrap;
+            case F_EVENT_DESC: {
+                u16 off = off_wrap & 0x7fff;
+                bool ev_wrap = (off_wrap >> 15) & 1;
+                return index == off && wrap == ev_wrap;
+            }
             default:
-                VCML_ERROR("illegal virtio event flags: 0x%04hx", flags);
+                return false;
             }
         }
     };
@@ -482,6 +486,7 @@ private:
     static_assert(sizeof(vq_event) == 4, "event area size mismatch");
 
     u16 m_last_avail_idx;
+    u16 m_last_used_idx;
 
     vq_desc* m_desc;
     vq_event* m_driver;

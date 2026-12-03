@@ -152,6 +152,8 @@ bool virtqueue::get(vq_message& msg) {
     msg.dmi = dmi;
     msg.status = VIRTIO_INCOMPLETE;
     msg.index = -1;
+    msg.id = 0;
+    msg.used_descs = 1;
     msg.in.clear();
     msg.out.clear();
 
@@ -336,8 +338,10 @@ virtio_status split_virtqueue::do_put(vq_message& msg) {
         return VIRTIO_ERR_DESC;
     }
 
-    if ((m_used_ev && *m_used_ev == m_used->idx) || !m_avail->no_irq())
-        notify = true;
+    if (m_used_ev)
+        notify = (*m_used_ev == m_used->idx);
+    else
+        notify = !m_avail->no_irq();
 
     m_used->ring[m_used->idx % size].id = msg.index;
     m_used->ring[m_used->idx % size].len = msg.length_out();
@@ -351,6 +355,7 @@ packed_virtqueue::packed_virtqueue(const virtio_queue_desc& queue_desc,
                                    const trace_publisher& tracer):
     virtqueue(queue_desc, std::move(dmifn), tracer),
     m_last_avail_idx(0),
+    m_last_used_idx(0),
     m_desc(nullptr),
     m_driver(nullptr),
     m_device(nullptr),
@@ -427,6 +432,7 @@ virtio_status packed_virtqueue::do_get(vq_message& msg) {
     u32 index = msg.index;
     bool wrap = m_wrap_get;
     bool indirect = desc->is_indirect();
+    u16 buf_id = desc->id;
 
     if (indirect) {
         if (!desc->len || desc->len % sizeof(vq_desc)) {
@@ -449,6 +455,8 @@ virtio_status packed_virtqueue::do_get(vq_message& msg) {
             log_warn("descriptor not available");
             return VIRTIO_ERR_DESC;
         }
+        if (!indirect)
+            buf_id = desc->id;
 
         if (!desc->is_write() && msg.length_out() > 0)
             log_warn("invalid descriptor order");
@@ -500,6 +508,9 @@ virtio_status packed_virtqueue::do_get(vq_message& msg) {
         desc = base + index;
     }
 
+    msg.id = buf_id;
+    msg.used_descs = indirect ? 1 : count;
+
     m_last_avail_idx += indirect ? 1 : count;
     if (m_last_avail_idx >= size) {
         m_last_avail_idx -= size;
@@ -510,41 +521,47 @@ virtio_status packed_virtqueue::do_get(vq_message& msg) {
 }
 
 virtio_status packed_virtqueue::do_put(vq_message& msg) {
-    u32 index = msg.index;
-    if (index >= size) {
-        log_warn("index out of bounds: %u", index);
+    u32 count = msg.used_descs;
+    if (msg.index >= size || count == 0 || count > size) {
+        log_warn("index out of bounds: %u (count=%u)", msg.index, count);
         return VIRTIO_ERR_DESC;
     }
 
-    vq_desc* head = m_desc + index;
-    notify = m_driver ? m_driver->should_notify(index) : true;
-
-    // the buffer id is stored in the last descriptor of a chain
-    u32 count = 1;
-    u16 id = head->id;
-    if (!head->is_indirect()) {
-        vq_desc* desc = head;
-        while (desc->is_chained()) {
-            if (count++ >= size) {
-                log_warn("descriptor chain too long");
-                return VIRTIO_ERR_CHAIN;
+    notify = false;
+    if (!m_driver) {
+        notify = true;
+    } else if (m_driver->is_desc_event()) {
+        u32 cur = m_last_used_idx;
+        bool w = m_wrap_put;
+        for (u32 i = 0; i < count; i++) {
+            if (m_driver->should_notify(cur, w)) {
+                notify = true;
+                break;
             }
-
-            desc = m_desc + (index + count - 1) % size;
+            if (++cur >= size) {
+                cur = 0;
+                w = !w;
+            }
         }
-
-        id = desc->id;
+    } else {
+        if ((m_driver->flags & vq_event::F_EVENT_MASK) ==
+            vq_event::F_EVENT_MASK)
+            log_warn("illegal virtio event flags: 0x%04hx", m_driver->flags);
+        notify = m_driver->should_notify(m_last_used_idx, m_wrap_put);
     }
 
-    head->id = id;
+    vq_desc* head = m_desc + m_last_used_idx;
+    head->id = msg.id;
     head->len = msg.length_out();
+    u16 flags = msg.length_out() > 0 ? +vq_desc::F_WRITE : 0;
+    if (m_wrap_put)
+        flags |= vq_desc::F_PACKED_AVAIL | vq_desc::F_PACKED_USED;
+    head->flags = flags;
 
-    for (u32 i = 0; i < count; i++) {
-        m_desc[index].mark_used(m_wrap_put);
-        if (++index >= size) {
-            index = 0;
-            m_wrap_put = !m_wrap_put;
-        }
+    m_last_used_idx += count;
+    if (m_last_used_idx >= size) {
+        m_last_used_idx -= size;
+        m_wrap_put = !m_wrap_put;
     }
 
     return VIRTIO_OK;
