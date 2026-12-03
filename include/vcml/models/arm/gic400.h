@@ -315,7 +315,6 @@ public:
 
         tlm_target_socket in;
 
-        u8 get_irq_priority(size_t cpu, size_t irq);
         // list register state control
         bool is_lr_pending(size_t lr, size_t cpu);
         void set_lr_pending(size_t lr, size_t cpu, bool p);
@@ -325,9 +324,13 @@ public:
         u8 get_lr_cpuid(size_t lr, size_t cpu);
         void set_lr_hw(size_t lr, size_t cpu, bool p);
         bool is_lr_hw(size_t lr, size_t cpu);
-        u8 get_lr(size_t irq, size_t cpu);
+        int find_highest_pend_lr(size_t cpu) const;
+        int find_active_lr(size_t cpu, u16 vid, u8 cpuid,
+                           group_mode group) const;
         void set_lr_prio(size_t lr, size_t cpu, u32 prio);
+        u8 get_lr_prio(size_t lr, size_t cpu) const;
         void set_lr_vid(size_t lr, size_t cpu, u16 virt_id);
+        u16 get_lr_vid(size_t lr, size_t cpu) const;
         void set_lr_physid(size_t lr, size_t cpu, u16 phys_id);
         u16 get_lr_physid(size_t lr, size_t cpu);
         group_mode get_lr_group(size_t lr, size_t cpu);
@@ -345,6 +348,7 @@ public:
 
         void write_bpr(u32 val);
         void write_ctlr(u32 val);
+        void write_pmr(u32 val);
         template <bool ALIAS>
         u32 read_iar(bool debug);
         template <bool ALIAS>
@@ -590,8 +594,16 @@ inline void gic400::vifctrl::set_lr_prio(size_t lr, size_t cpu, u32 prio) {
     m_lr_state[cpu][lr].prio = prio;
 }
 
+inline u8 gic400::vifctrl::get_lr_prio(size_t lr, size_t cpu) const {
+    return static_cast<u8>(m_lr_state[cpu][lr].prio << 3);
+}
+
 inline void gic400::vifctrl::set_lr_vid(size_t lr, size_t cpu, u16 virt_id) {
     m_lr_state[cpu][lr].virtual_id = virt_id;
+}
+
+inline u16 gic400::vifctrl::get_lr_vid(size_t lr, size_t cpu) const {
+    return m_lr_state[cpu][lr].virtual_id;
 }
 
 inline void gic400::vifctrl::set_lr_physid(size_t lr, size_t cpu,

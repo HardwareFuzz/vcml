@@ -1118,33 +1118,37 @@ void gic400::vifctrl::write_apr(u32 val) {
 
     u8 prio = IDLE_PRIO;
     if (val != 0)
-        prio = fls(val) << (VIRT_BPR_MIN + 1);
+        prio = ctz(val) << (VIRT_BPR_MIN + 1);
     m_parent->vcpuif.rpr.bank(cpu) = prio;
     apr = val;
+    m_parent->update(true);
 }
 
-u8 gic400::vifctrl::get_irq_priority(size_t cpu, size_t irq) {
+int gic400::vifctrl::find_highest_pend_lr(size_t cpu) const {
+    int best_lr = -1;
+    u32 best_prio = IDLE_PRIO;
     for (size_t i = 0; i < NLR; i++) {
-        if (m_lr_state[cpu][i].virtual_id == irq &&
-            (m_lr_state[cpu][i].active || m_lr_state[cpu][i].pending)) {
-            return m_lr_state[cpu][i].prio;
+        const auto& entry = m_lr_state[cpu][i];
+        u32 prio = static_cast<u32>(entry.prio) << 3;
+        if (entry.pending && !entry.active && prio < best_prio) {
+            best_prio = prio;
+            best_lr = static_cast<int>(i);
         }
     }
-
-    log_error("failed getting LR prio for irq %zu on cpu %zu", irq, cpu);
-    return 0;
+    return best_lr;
 }
 
-u8 gic400::vifctrl::get_lr(size_t irq, size_t cpu) {
+int gic400::vifctrl::find_active_lr(size_t cpu, u16 vid, u8 cpuid,
+                                    group_mode group) const {
     for (size_t i = 0; i < NLR; i++) {
-        if (m_lr_state[cpu][i].virtual_id == irq &&
-            (m_lr_state[cpu][i].active || m_lr_state[cpu][i].pending)) {
-            return i;
-        }
+        const auto& entry = m_lr_state[cpu][i];
+        if (!entry.active || entry.virtual_id != vid || entry.group != group)
+            continue;
+        if (vid < NSGI && !entry.hw && entry.cpu_id != cpuid)
+            continue;
+        return static_cast<int>(i);
     }
-
-    log_error("failed getting LR for irq %zu on cpu %zu", irq, cpu);
-    return 0;
+    return -1;
 }
 
 gic400::vifctrl::vifctrl(const sc_module_name& nm):
@@ -1188,6 +1192,11 @@ void gic400::vcpuif::write_ctlr(u32 val) {
     ctlr = val;
 }
 
+void gic400::vcpuif::write_pmr(u32 val) {
+    pmr = val & P_MASK;
+    m_parent->update(true);
+}
+
 void gic400::vcpuif::write_bpr(u32 val) {
     bpr = std::clamp<u32>(BPR_P::set(val), VIRT_BPR_MIN, VIRT_BPR_MAX);
 }
@@ -1200,15 +1209,18 @@ u32 gic400::vcpuif::read_iar(bool debug) {
     const char* reg_nm = ALIAS ? "aiar" : "iar";
     size_t cpu = get_cpu(*this, reg_nm);
 
-    auto [irq, _] = m_parent->get_highest_pend_irq(cpu, true);
+    int lr_idx = m_vifctrl->find_highest_pend_lr(cpu);
 
-    // check if CPU is acknowledging a not pending interrupt
-    if (irq == SPURIOUS_IRQ ||
-        m_vifctrl->get_irq_priority(cpu, irq) >= rpr.bank(cpu)) {
+    // check if CPU is acknowledging a not pending or masked interrupt
+    if (lr_idx < 0)
         return SPURIOUS_IRQ;
-    }
 
-    u8 lr = m_vifctrl->get_lr(irq, cpu);
+    u8 lr = static_cast<u8>(lr_idx);
+    size_t irq = m_vifctrl->get_lr_vid(lr, cpu);
+    u32 prio = m_vifctrl->get_lr_prio(lr, cpu);
+    if (prio >= pmr.bank(cpu) || prio >= rpr.bank(cpu))
+        return SPURIOUS_IRQ;
+
     group_mode group = m_vifctrl->get_lr_group(lr, cpu);
     if ((ALIAS && group == GRP0) || (!ALIAS && group == GRP1))
         return SPURIOUS_IRQ;
@@ -1218,7 +1230,6 @@ u32 gic400::vcpuif::read_iar(bool debug) {
         return ACKCTL_DISABLED_IRQ;
 
     u32 rbpr = group == GRP1 ? abpr : bpr;
-    u32 prio = m_vifctrl->get_irq_priority(cpu, irq) << 3;
     u32 mask = ~0ul << (extract(rbpr, 0, 3) + 1);
     rpr.bank(cpu) = prio & mask;
     u32 preemptlvl = prio >> ((ALIAS ? VIRT_ABPR_MIN : VIRT_BPR_MIN) + 1);
@@ -1244,17 +1255,25 @@ void gic400::vcpuif::write_eoir(u32 val) {
     u32& reg = ALIAS ? aeoir.bank(cpu) : eoir.bank(cpu);
 
     u32 irq = extract(val, 0, 10);
+    u8 src_cpu = extract(val, 10, 3);
 
-    if (irq >= m_parent->get_irq_num()) {
+    if (irq == SPURIOUS_IRQ)
+        return;
+
+    if (irq >= RESERVED_IRQ) {
         log_warn("(%s) invalid irq %d ignored", reg_nm, irq);
         return;
     }
 
-    u8 lr = m_vifctrl->get_lr(irq, cpu);
-    group_mode group = m_vifctrl->get_lr_group(lr, cpu);
-    if ((ALIAS && group == GRP0) || (!ALIAS && group == GRP1))
+    group_mode exp_group = ALIAS ? GRP1 : GRP0;
+    int lr_idx = m_vifctrl->find_active_lr(cpu, irq, src_cpu, exp_group);
+    if (lr_idx < 0) {
+        log_warn("(%s) no active LR for virq %d (cpuid %u) on cpu %zu", reg_nm,
+                 irq, src_cpu, cpu);
         return;
+    }
 
+    u8 lr = static_cast<u8>(lr_idx);
     log_debug("(%s) cpu %zu eois virq %d", reg_nm, cpu, irq);
 
     // drop priority and update APR
@@ -1262,7 +1281,7 @@ void gic400::vcpuif::write_eoir(u32 val) {
     u32 apr = m_parent->vifctrl.apr.bank(cpu);
 
     if (apr) {
-        rpr.bank(cpu) = fls(apr)
+        rpr.bank(cpu) = ctz(apr)
                         << ((ALIAS ? VIRT_ABPR_MIN : VIRT_BPR_MIN) + 1);
     } else
         rpr.bank(cpu) = IDLE_PRIO;
@@ -1317,6 +1336,7 @@ gic400::vcpuif::vcpuif(const sc_module_name& nm, class vifctrl* ctrl):
 
     pmr.set_banked();
     pmr.allow_read_write();
+    pmr.on_write(&vcpuif::write_pmr);
 
     bpr.set_banked();
     bpr.allow_read_write();
@@ -1422,14 +1442,10 @@ pair<size_t, u32> gic400::get_highest_pend_irq(size_t cpu, bool virt) {
             }
         }
     } else {
-        for (size_t lr_idx = 0; lr_idx < NLR; lr_idx++) {
-            if (vifctrl.is_lr_pending(lr_idx, cpu)) {
-                u8 prio = extract(vifctrl.lr.bank(cpu, lr_idx), 23, 5);
-                if (prio < best_prio) {
-                    best_prio = prio;
-                    best_irq = extract(vifctrl.lr.bank(cpu, lr_idx), 0, 10);
-                }
-            }
+        int lr_idx = vifctrl.find_highest_pend_lr(cpu);
+        if (lr_idx >= 0) {
+            best_prio = vifctrl.get_lr_prio(lr_idx, cpu);
+            best_irq = vifctrl.get_lr_vid(lr_idx, cpu);
         }
     }
     return { best_irq, best_prio };
@@ -1472,20 +1488,30 @@ pair<bool, bool> gic400::update_excp_state(size_t cpu, size_t& irq,
     bool next_irq = false;
     bool next_grp0 = false;
 
-    auto [tmp, prio] = get_highest_pend_irq(cpu, virt);
-    irq = tmp;
-
-    if (irq == SPURIOUS_IRQ)
-        return { false, false };
+    u32 prio = IDLE_PRIO;
+    u8 lr = 0;
+    if (virt) {
+        int lr_idx = vifctrl.find_highest_pend_lr(cpu);
+        if (lr_idx < 0) {
+            irq = SPURIOUS_IRQ;
+            return { false, false };
+        }
+        lr = static_cast<u8>(lr_idx);
+        irq = vifctrl.get_lr_vid(lr, cpu);
+        prio = vifctrl.get_lr_prio(lr, cpu);
+    } else {
+        auto [tmp, p] = get_highest_pend_irq(cpu, false);
+        irq = tmp;
+        prio = p;
+        if (irq == SPURIOUS_IRQ)
+            return { false, false };
+    }
 
     u32 pmr = virt ? vcpuif.pmr.bank(cpu) : cpuif.pmr.bank(cpu);
     u32 ctlr = virt ? vcpuif.ctlr.bank(cpu) : cpuif.ctlr.bank(cpu);
     u32 bpr = virt ? vcpuif.bpr.bank(cpu) : cpuif.bpr.bank(cpu);
     u32 abpr = virt ? vcpuif.abpr.bank(cpu) : cpuif.abpr.bank(cpu);
     u32 rpr = virt ? vcpuif.rpr.bank(cpu) : cpuif.rpr.bank(cpu);
-    u8 lr = 0;
-    if (virt)
-        lr = vifctrl.get_lr(irq, cpu);
     group_mode group = virt ? vifctrl.get_lr_group(lr, cpu)
                             : get_irq_group(irq, cpu_mask);
     bool pend = virt ? vifctrl.is_lr_pending(lr, cpu)
