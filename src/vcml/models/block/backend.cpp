@@ -34,6 +34,9 @@ void backend::wzero(size_t size, bool may_unmap) {
 }
 
 void backend::discard(size_t size) {
+    VCML_REPORT_ON(m_readonly, "discarding on read-only file");
+    VCML_REPORT_ON(size > remaining(),
+                   "attempt to discard beyond end of buffer");
     size_t cur = pos();
     seek(cur + size);
 }

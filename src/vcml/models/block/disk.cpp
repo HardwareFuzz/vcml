@@ -139,6 +139,8 @@ bool disk::write(const u8* buffer, size_t size) {
     if (m_backend && !m_backend->readonly()) {
         try {
             if (writeignore) {
+                VCML_REPORT_ON(size > m_backend->remaining(),
+                               "writing beyond end of file");
                 m_backend->seek(m_backend->pos() + size);
             } else {
                 m_backend->write(buffer, size);
@@ -162,6 +164,8 @@ bool disk::wzero(size_t size, bool may_unmap) {
     if (m_backend && !m_backend->readonly()) {
         try {
             if (writeignore) {
+                VCML_REPORT_ON(size > m_backend->remaining(),
+                               "writing beyond end of file");
                 m_backend->seek(m_backend->pos() + size);
             } else {
                 m_backend->wzero(size, may_unmap);
@@ -182,9 +186,15 @@ bool disk::discard(size_t size) {
     stats.num_discard_req++;
     stats.num_req++;
 
-    if (m_backend) {
+    if (m_backend && !m_backend->readonly()) {
         try {
-            m_backend->discard(size);
+            if (writeignore) {
+                VCML_REPORT_ON(size > m_backend->remaining(),
+                               "attempt to discard beyond end of buffer");
+                m_backend->seek(m_backend->pos() + size);
+            } else {
+                m_backend->discard(size);
+            }
             return true;
         } catch (std::exception& ex) {
             log.warn(ex);

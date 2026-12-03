@@ -61,6 +61,13 @@ struct virtio_blk_dwz {
     u32 flags;
 };
 
+static bool sector_offset(u64 sector, size_t& offset) {
+    if (sector > std::numeric_limits<size_t>::max() / SECTOR_SIZE)
+        return false;
+    offset = static_cast<size_t>(sector) * SECTOR_SIZE;
+    return true;
+}
+
 static void put_status(vq_message& msg, u8 status) {
     size_t sz = msg.length_out();
     msg.copy_out(status, sz - 1);
@@ -113,7 +120,8 @@ bool blk::process_in(virtio_blk_req& req, vq_message& msg) {
         return true;
     }
 
-    if (!disk.seek(req.sector * SECTOR_SIZE)) {
+    size_t offset = 0;
+    if (!sector_offset(req.sector, offset) || !disk.seek(offset)) {
         log_warn("seek request failed for sector %llu", req.sector);
         put_status(msg, VIRTIO_BLK_S_IOERR);
         return true;
@@ -143,7 +151,8 @@ bool blk::process_out(virtio_blk_req& req, vq_message& msg) {
         return true;
     }
 
-    if (!disk.seek(req.sector * SECTOR_SIZE)) {
+    size_t offset = 0;
+    if (!sector_offset(req.sector, offset) || !disk.seek(offset)) {
         log_warn("seek request failed for sector %llu", req.sector);
         put_status(msg, VIRTIO_BLK_S_IOERR);
         return true;
@@ -192,13 +201,20 @@ bool blk::process_discard(virtio_blk_req& req, vq_message& msg) {
         return false;
     }
 
-    if (!disk.seek(dwz.sector * SECTOR_SIZE)) {
+    size_t offset = 0;
+    size_t length = 0;
+    if (!sector_offset(dwz.sector, offset) || !disk.seek(offset)) {
         log_warn("seek request failed for sector %llu", dwz.sector);
         put_status(msg, VIRTIO_BLK_S_IOERR);
         return true;
     }
 
-    size_t length = dwz.num_sectors * SECTOR_SIZE;
+    if (!sector_offset(dwz.num_sectors, length)) {
+        log_warn("discard length overflow for %u sectors", dwz.num_sectors);
+        put_status(msg, VIRTIO_BLK_S_IOERR);
+        return true;
+    }
+
     log_debug("discard sector %llu, %zu bytes", dwz.sector, length);
     if (!disk.discard(length)) {
         log_warn("discard request failed for sector %llu", dwz.sector);
@@ -217,13 +233,20 @@ bool blk::process_write_zeroes(virtio_blk_req& req, vq_message& msg) {
         return false;
     }
 
-    if (!disk.seek(dwz.sector * SECTOR_SIZE)) {
+    size_t offset = 0;
+    size_t length = 0;
+    if (!sector_offset(dwz.sector, offset) || !disk.seek(offset)) {
         log_warn("seek request failed for sector %llu", dwz.sector);
         put_status(msg, VIRTIO_BLK_S_IOERR);
         return true;
     }
 
-    size_t length = dwz.num_sectors * SECTOR_SIZE;
+    if (!sector_offset(dwz.num_sectors, length)) {
+        log_warn("write zero length overflow for %u sectors", dwz.num_sectors);
+        put_status(msg, VIRTIO_BLK_S_IOERR);
+        return true;
+    }
+
     log_debug("write zeros to sector %llu, %zu bytes", dwz.sector, length);
     if (!disk.wzero(length, dwz.flags & VIRTIO_BLK_FLAG_UNMAP)) {
         log_warn("write zero request failed for sector %llu", dwz.sector);
