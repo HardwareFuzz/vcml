@@ -698,6 +698,7 @@ void gic400::cpuif::write_ctlr(u32 val) {
         log_debug("(ctlr) disabling group 1 on cpu %zu",
                   get_cpu(*this, "ctlr"));
     ctlr = val & GICC_CTLR_MASK;
+    m_parent->update();
 }
 
 u32 gic400::cpuif::read_pmr() {
@@ -835,13 +836,13 @@ void gic400::cpuif::write_eoir(u32 val) {
     if (m_parent->secure && !in_secure_transaction())
         eoi_mode_mask = GICC_CTLR_EOI_MODE_NS;
 
-    // skip interrupt disable?
-    if (ctlr.bank(cpu) & eoi_mode_mask)
-        return;
+    // skip interrupt deactivation when EOImode splits priority drop and DIR
+    if (!(ctlr.bank(cpu) & eoi_mode_mask)) {
+        cpu_mask_t cpu_mask = m_parent->get_cpu_mask(cpu, irq);
+        m_parent->set_irq_active(irq, false, cpu_mask);
+        m_parent->set_irq_signaled(irq, false, cpu_mask);
+    }
 
-    cpu_mask_t cpu_mask = m_parent->get_cpu_mask(cpu, irq);
-    m_parent->set_irq_active(irq, false, cpu_mask);
-    m_parent->set_irq_signaled(irq, false, cpu_mask);
     m_parent->update();
 }
 
@@ -1186,6 +1187,7 @@ void gic400::vcpuif::write_ctlr(u32 val) {
     if (val > 1)
         log_error("(vctlr) using unimplemented features");
     ctlr = val;
+    m_parent->update(true);
 }
 
 void gic400::vcpuif::write_bpr(u32 val) {
@@ -1525,6 +1527,7 @@ void gic400::update(bool virt) {
         if (!virt && !((distif.ctlr.bank(cpu) & group_mask) &&
                        (cpuif.ctlr.bank(cpu) & group_mask))) {
             cpuif.hppir.bank(cpu) = SPURIOUS_IRQ;
+            cpuif.ahppir.bank(cpu) = SPURIOUS_IRQ;
             irq_out[cpu] = false;
             fiq_out[cpu] = false;
             continue;
@@ -1532,6 +1535,7 @@ void gic400::update(bool virt) {
 
         if (virt && !(vifctrl.hcr.bank(cpu) & group_mask)) {
             vcpuif.hppir.bank(cpu) = SPURIOUS_IRQ;
+            vcpuif.ahppir.bank(cpu) = SPURIOUS_IRQ;
             virq_out[cpu] = false;
             vfiq_out[cpu] = false;
             continue;
