@@ -39,7 +39,14 @@ void mmio::enable_virtqueue(u32 vqid) {
     qd.driver = (u64)queue_driver_hi << 32 | (u64)queue_driver_lo;
     qd.device = (u64)queue_device_hi << 32 | (u64)queue_device_lo;
 
-    qd.size = queue_num;
+    u32 qsize = queue_num;
+    if (qsize == 0) {
+        log_warn("virtqueue %u size cannot be 0", qd.id);
+        status = VIRTIO_STATUS_DEVICE_NEEDS_RESET;
+        return;
+    }
+
+    qd.size = qsize;
     if (qd.size > qd.limit) {
         log_warn("virtqueue %u size %u exceeds limit %u, truncated", qd.id,
                  qd.size, qd.limit);
@@ -60,6 +67,8 @@ void mmio::enable_virtqueue(u32 vqid) {
 
     if (!q->validate()) {
         log_warn("failed to enable virtqueue %u", vqid);
+        delete q;
+        m_queues.erase(vqid);
         status = VIRTIO_STATUS_DEVICE_NEEDS_RESET;
     }
 }
@@ -106,6 +115,17 @@ void mmio::reset_virtqueue(u32 vqid) {
     desc->second.device = 0;
     desc->second.vector = VIRTIO_NO_VECTOR;
     desc->second.has_event_idx = false;
+
+    if (vqid == queue_sel) {
+        queue_num = 0;
+        queue_ready = 0;
+        queue_desc_lo = 0;
+        queue_desc_hi = 0;
+        queue_driver_lo = 0;
+        queue_driver_hi = 0;
+        queue_device_lo = 0;
+        queue_device_hi = 0;
+    }
 }
 
 void mmio::cleanup_virtqueues() {
@@ -127,6 +147,16 @@ void mmio::reset_device() {
     }
 
     m_drv_features = 0;
+    interrupt_status = 0;
+    irq = false;
+    queue_ready = 0;
+    queue_desc_lo = 0;
+    queue_desc_hi = 0;
+    queue_driver_lo = 0;
+    queue_driver_hi = 0;
+    queue_device_lo = 0;
+    queue_device_hi = 0;
+    config_gen = 0;
     status = 0;
     virtio_out->reset();
 }
@@ -372,15 +402,17 @@ void mmio::write_queue_sel(u32 val) {
 }
 
 void mmio::write_queue_ready(u32 val) {
-    if (val >= VIRTQUEUE_MAX) {
-        log_warn("illegal virtqueue id %u", val);
+    if (val > 1) {
+        log_warn("illegal queue_ready value %u", val);
         return;
     }
 
-    if ((queue_ready = val))
+    if (val)
         enable_virtqueue(queue_sel);
     else
         disable_virtqueue(queue_sel);
+
+    queue_ready = m_queues.count(queue_sel) > 0 ? 1 : 0;
 }
 
 void mmio::write_queue_notify(u32 val) {
@@ -442,11 +474,19 @@ void mmio::write_status(u32 val) {
 
 void mmio::write_shm_sel(u32 val) {
     if (m_shm) {
+        u64 len = m_shm->region_size(val);
+        u64 base = m_shm->region_base(val);
         shm_sel = val;
-        shm_len_lo = m_shm->region_size(val);
-        shm_len_hi = m_shm->region_size(val) >> 32;
-        shm_base_lo = (shm_base + m_shm->region_base(val));
-        shm_base_hi = (shm_base + m_shm->region_base(val)) >> 32;
+        shm_len_lo = (u32)len;
+        shm_len_hi = (u32)(len >> 32);
+        if (len == ~0ull || base == ~0ull) {
+            shm_base_lo = -1;
+            shm_base_hi = -1;
+        } else {
+            u64 addr = shm_base + base;
+            shm_base_lo = (u32)addr;
+            shm_base_hi = (u32)(addr >> 32);
+        }
     } else {
         shm_sel = -1;
         shm_len_lo = -1;
@@ -457,8 +497,10 @@ void mmio::write_shm_sel(u32 val) {
 }
 
 void mmio::write_queue_reset(u32 val) {
-    if (!has_feature(VIRTIO_F_RING_RESET))
+    if (!has_feature(VIRTIO_F_RING_RESET)) {
         log_warn("attempt to reset virtqueue without VIRTIO_F_RING_RESET");
+        return;
+    }
 
     if (val == 1) {
         queue_reset = 1;

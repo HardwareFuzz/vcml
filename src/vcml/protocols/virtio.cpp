@@ -199,6 +199,11 @@ split_virtqueue::~split_virtqueue() {
 }
 
 bool split_virtqueue::validate() {
+    if (size == 0) {
+        log_warn("invalid split virtqueue %u size 0", id);
+        return false;
+    }
+
     if (m_desc && m_avail && m_used)
         return true;
 
@@ -314,7 +319,7 @@ virtio_status split_virtqueue::do_get(vq_message& msg) {
         if (!desc->is_chained())
             return VIRTIO_OK;
 
-        if (desc->next >= size) {
+        if (desc->next >= limit) {
             log_warn("broken descriptor chain");
             return VIRTIO_ERR_CHAIN;
         }
@@ -365,6 +370,11 @@ packed_virtqueue::~packed_virtqueue() {
 }
 
 bool packed_virtqueue::validate() {
+    if (size == 0) {
+        log_warn("invalid packed virtqueue %u size 0", id);
+        return false;
+    }
+
     if (m_desc && ((m_driver && m_device) || !has_event_idx))
         return true;
 
