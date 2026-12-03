@@ -58,7 +58,12 @@ public:
 
     u64 offset(u64 virt) const { return virt - m_virt; }
 
-    range memory() const { return { m_virt, m_virt + m_size - 1 }; }
+    range memory() const {
+        if (m_size == 0)
+            return m_virt > 0 ? range(m_virt, m_virt - 1) : range(1, 0);
+        u64 end = (m_virt > ~0ull - (m_size - 1)) ? ~0ull : m_virt + m_size - 1;
+        return { m_virt, end };
+    }
 };
 
 class symtab
@@ -82,6 +87,10 @@ public:
     const symset& objects() const { return m_objects; }
 
     symtab() = default;
+    symtab(const symtab& other);
+    symtab(symtab&& other) noexcept;
+    symtab& operator=(const symtab& other);
+    symtab& operator=(symtab&& other) noexcept;
     ~symtab() = default;
 
     void insert(const symbol& sym);
@@ -114,6 +123,8 @@ private:
 
     void remove_function(const symbol& sym);
     void remove_object(const symbol& sym);
+
+    void rebuild_name_maps();
 };
 
 } // namespace debugging

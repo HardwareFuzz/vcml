@@ -32,6 +32,50 @@ symbol::symbol(const string& name, symkind kind, endianess endian, u64 sz,
     m_phys(phys_addr) {
 }
 
+symtab::symtab(const symtab& other):
+    m_functions(other.m_functions),
+    m_objects(other.m_objects),
+    m_function_names(),
+    m_object_names() {
+    rebuild_name_maps();
+}
+
+symtab::symtab(symtab&& other) noexcept:
+    m_functions(std::move(other.m_functions)),
+    m_objects(std::move(other.m_objects)),
+    m_function_names(std::move(other.m_function_names)),
+    m_object_names(std::move(other.m_object_names)) {
+}
+
+symtab& symtab::operator=(const symtab& other) {
+    if (this != &other) {
+        symtab copy(other);
+        *this = std::move(copy);
+    }
+    return *this;
+}
+
+symtab& symtab::operator=(symtab&& other) noexcept {
+    if (this != &other) {
+        m_function_names.clear();
+        m_object_names.clear();
+        m_functions = std::move(other.m_functions);
+        m_objects = std::move(other.m_objects);
+        m_function_names = std::move(other.m_function_names);
+        m_object_names = std::move(other.m_object_names);
+    }
+    return *this;
+}
+
+void symtab::rebuild_name_maps() {
+    m_function_names.clear();
+    m_object_names.clear();
+    for (const auto& func : m_functions)
+        m_function_names[func.name()] = &func;
+    for (const auto& obj : m_objects)
+        m_object_names[obj.name()] = &obj;
+}
+
 void symtab::insert(const symbol& sym) {
     if (!sym.is_function() && !sym.is_object())
         VCML_ERROR("symbol '%s' has no known type", sym.name());
@@ -85,17 +129,25 @@ const symbol* symtab::find_function(u64 addr) const {
         return nullptr;
     if (addr < m_functions.begin()->virt_addr())
         return nullptr;
-    if (addr > m_functions.rbegin()->memory().end)
-        return nullptr;
 
     symbol upper("", SYMKIND_FUNCTION, ENDIAN_LITTLE, 0, addr, addr);
     auto it = m_functions.upper_bound(upper);
+    if (it == m_functions.begin())
+        return nullptr;
 
     // find first that is not greater than addr
-    const symbol& sym = *--it;
-    if (sym.size() > 0 && !sym.memory().includes(addr))
-        return nullptr;
-    return &sym;
+    --it;
+    if (it->size() == 0 || it->memory().includes(addr))
+        return &(*it);
+
+    // fall back to any enclosing earlier sized symbol
+    while (it != m_functions.begin()) {
+        --it;
+        if (it->size() > 0 && it->memory().includes(addr))
+            return &(*it);
+    }
+
+    return nullptr;
 }
 
 const symbol* symtab::find_object(const string& name) const {
@@ -108,17 +160,25 @@ const symbol* symtab::find_object(u64 addr) const {
         return nullptr;
     if (addr < m_objects.begin()->virt_addr())
         return nullptr;
-    if (addr > m_objects.rbegin()->memory().end)
-        return nullptr;
 
     symbol upper("", SYMKIND_OBJECT, ENDIAN_LITTLE, 0, addr, addr);
     auto it = m_objects.upper_bound(upper);
+    if (it == m_objects.begin())
+        return nullptr;
 
     // find first that is not greater than addr
-    const symbol& sym = *--it;
-    if (sym.size() > 0 && !sym.memory().includes(addr))
-        return nullptr;
-    return &sym;
+    --it;
+    if (it->size() == 0 || it->memory().includes(addr))
+        return &(*it);
+
+    // fall back to any enclosing earlier sized symbol
+    while (it != m_objects.begin()) {
+        --it;
+        if (it->size() > 0 && it->memory().includes(addr))
+            return &(*it);
+    }
+
+    return nullptr;
 }
 
 void symtab::merge(const symtab& other) {
@@ -186,17 +246,45 @@ void symtab::insert_object(const symbol& sym) {
 }
 
 void symtab::remove_function(const symbol& sym) {
-    auto func = m_function_names.find(sym.name());
-    if (func != m_function_names.end())
+    auto it = m_functions.find(sym);
+    if (it == m_functions.end())
+        return;
+
+    string name = it->name();
+    const symbol* ptr = &(*it);
+    m_functions.erase(it);
+
+    auto func = m_function_names.find(name);
+    if (func != m_function_names.end() && func->second == ptr) {
         m_function_names.erase(func);
-    m_functions.erase(sym);
+        for (const auto& other : m_functions) {
+            if (name == other.name()) {
+                m_function_names[name] = &other;
+                break;
+            }
+        }
+    }
 }
 
 void symtab::remove_object(const symbol& sym) {
-    auto obj = m_object_names.find(sym.name());
-    if (obj != m_object_names.end())
+    auto it = m_objects.find(sym);
+    if (it == m_objects.end())
+        return;
+
+    string name = it->name();
+    const symbol* ptr = &(*it);
+    m_objects.erase(it);
+
+    auto obj = m_object_names.find(name);
+    if (obj != m_object_names.end() && obj->second == ptr) {
         m_object_names.erase(obj);
-    m_objects.erase(sym);
+        for (const auto& other : m_objects) {
+            if (name == other.name()) {
+                m_object_names[name] = &other;
+                break;
+            }
+        }
+    }
 }
 
 } // namespace debugging
