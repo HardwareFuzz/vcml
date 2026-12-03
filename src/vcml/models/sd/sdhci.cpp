@@ -18,6 +18,9 @@ void sdhci::reset_response(int response_reg_nr) {
 }
 
 void sdhci::store_response() {
+    if (m_cmd.resp_len < 2)
+        return;
+
     // for different kinds of responses the card status has to be written
     // in different bytes of the RESPONSE registers, see
     // SD Host Controller Simplified Specification page 48 and Physical
@@ -39,7 +42,7 @@ void sdhci::store_response() {
 
     reset_response(resp_reg_nr);
 
-    for (unsigned int i = 1; i < m_cmd.resp_len - 1; i++) {
+    for (unsigned int i = 1; i < m_cmd.resp_len - 1 && resp_reg_nr >= 0; i++) {
         // first write the lowest response byte (response[1]), (response[0]
         // and response[5] just contain CMD number and CRC bits)
         response[resp_reg_nr] |= m_cmd.response[i] << (shift_count * 8);
@@ -115,72 +118,105 @@ void sdhci::set_present_state(unsigned int state) {
     }
 }
 
-void sdhci::transfer_data_from_sd() {
+bool sdhci::transfer_data_from_sd() {
     u16 sd_bufpos = 0;
+    u32 blksz = min<u32>(block_size & 0x0fff, sizeof(m_buffer) - 2);
 
-    while (sd_bufpos <= ((block_size & 0x0fff) + 2)) {
-        switch (sd_out.read_data(m_buffer[sd_bufpos++])) {
+    while (sd_bufpos <= blksz + 2) {
+        u8 dummy = 0;
+        u8& dst = sd_bufpos < sizeof(m_buffer) ? m_buffer[sd_bufpos] : dummy;
+        sd_bufpos++;
+        switch (sd_out.read_data(dst)) {
         case SDTX_OK:
             break;
 
         case SDTX_OK_BLK_DONE:
             // checking the CRC of the data block is not necessary
-            return;
+            return true;
 
         case SDTX_OK_COMPLETE:
-            return;
+            return true;
 
         default:
-            VCML_ERROR("card returned status error");
+            log_warn("card returned read status error");
+            normal_int_stat |= INT_ERROR;
+            error_int_stat |= ERR_DATA_END_BIT;
+            return false;
         }
     }
 
-    VCML_ERROR("no SDTX_OK_BLK_DONE or SDTX_OK_COMPLETE received");
+    log_warn("no SDTX_OK_BLK_DONE or SDTX_OK_COMPLETE received");
+    normal_int_stat |= INT_ERROR;
+    error_int_stat |= ERR_DATA_END_BIT;
+    return false;
 }
 
-void sdhci::transfer_data_to_sd() {
+bool sdhci::transfer_data_to_sd() {
     u16 sd_bufpos = 0;
+    u32 blksz = min<u32>(block_size & 0x0fff, sizeof(m_buffer) - 2);
 
-    while (sd_bufpos <= ((block_size & 0x0fff) + 2)) {
-        switch (sd_out.write_data(m_buffer[sd_bufpos++])) {
+    while (sd_bufpos <= blksz + 2) {
+        u8 data = sd_bufpos < sizeof(m_buffer) ? m_buffer[sd_bufpos] : 0xff;
+        sd_bufpos++;
+        switch (sd_out.write_data(data)) {
         case SDRX_OK:
             break;
 
         case SDRX_OK_BLK_DONE:
-            return;
+            return true;
 
         case SDRX_OK_COMPLETE:
-            return;
+            return true;
 
         case SDRX_ERR_CRC:
-            VCML_ERROR("SDRX_ERR_CRC");
-            return;
+            log_warn("SDRX_ERR_CRC");
+            normal_int_stat |= INT_ERROR;
+            error_int_stat |= ERR_DATA_CRC;
+            return false;
 
         case SDRX_ERR_INT:
-            VCML_ERROR("SDRX_ERR_INTERNAL");
-            return;
+            log_warn("SDRX_ERR_INTERNAL");
+            normal_int_stat |= INT_ERROR;
+            error_int_stat |= ERR_DATA_END_BIT;
+            return false;
 
         case SDRX_ERR_ILLEGAL:
-            VCML_ERROR("SDRX_ERR_ILLEGAL");
-            return;
+            log_warn("SDRX_ERR_ILLEGAL");
+            normal_int_stat |= INT_ERROR;
+            error_int_stat |= ERR_DATA_END_BIT;
+            return false;
 
         default:
-            VCML_ERROR("card returned status error");
+            log_warn("card returned write status error");
+            normal_int_stat |= INT_ERROR;
+            error_int_stat |= ERR_DATA_END_BIT;
+            return false;
         }
     }
 
-    VCML_ERROR("no SDRX_OK_BLK_DONE or SDRX_OK_COMPLETE received");
+    log_warn("no SDRX_OK_BLK_DONE or SDRX_OK_COMPLETE received");
+    normal_int_stat |= INT_ERROR;
+    error_int_stat |= ERR_DATA_END_BIT;
+    return false;
 }
 
 void sdhci::transfer_data_from_port() {
-    for (unsigned int i = 0; i < 4; i++)
+    for (unsigned int i = 0; i < 4 && m_bufptr < sizeof(m_buffer); i++)
         m_buffer[m_bufptr++] = (buffer_data_port >> 8 * i) & 0xff;
 }
 
 void sdhci::transfer_data_to_port() {
     buffer_data_port = 0x00000000;
-    for (unsigned int i = 0; i < 4; i++)
-        buffer_data_port |= m_buffer[m_bufptr++] << 8 * i;
+    for (unsigned int i = 0; i < 4 && m_bufptr < sizeof(m_buffer); i++)
+        buffer_data_port |= (u32)m_buffer[m_bufptr++] << 8 * i;
+}
+
+void sdhci::write_sdma_system_address(u32 val) {
+    sdma_system_address = val;
+    if (m_dma_paused) {
+        m_dma_paused = false;
+        m_dma_start.notify(SC_ZERO_TIME);
+    }
 }
 
 void sdhci::write_cmd(u16 val) {
@@ -209,11 +245,17 @@ void sdhci::write_cmd(u16 val) {
         break;
 
     case SD_OK_TX_RDY:
-        transfer_data_from_sd();
+        if (!transfer_data_from_sd()) {
+            present_state &= ~(READ_TRANSFER_ACTIVE | DAT_LINE_ACTIVE |
+                               COMMAND_INHIBIT_DAT);
+            break;
+        }
         if (!dma_enabled) {
             set_present_state(BUFFER_READ_ENABLE);
         } else {
             set_present_state(DAT_LINE_ACTIVE);
+            m_dma_active = true;
+            m_dma_abort = false;
             m_dma_start.notify(SC_ZERO_TIME);
         }
         break;
@@ -223,6 +265,8 @@ void sdhci::write_cmd(u16 val) {
             set_present_state(BUFFER_WRITE_ENABLE);
         } else {
             set_present_state(DAT_LINE_ACTIVE);
+            m_dma_active = true;
+            m_dma_abort = false;
             m_dma_start.notify(SC_ZERO_TIME);
         }
         break;
@@ -263,10 +307,11 @@ u32 sdhci::read_buffer_data_port(bool debug) {
 
     transfer_data_to_port();
 
-    u32 blksz = block_size & 0x0fff;
+    u32 blksz = min<u32>(block_size & 0x0fff, sizeof(m_buffer) - 2);
     if (m_bufptr >= blksz) { // block is completely read
         set_present_state(~BUFFER_READ_ENABLE);
-        block_count_16_bit -= 1;
+        if (block_count_16_bit > 0)
+            block_count_16_bit -= 1;
         m_bufptr = 0;
 
         if (block_count_16_bit == 0) { // all the data blocks are read
@@ -275,7 +320,12 @@ u32 sdhci::read_buffer_data_port(bool debug) {
             return buffer_data_port;
         }
 
-        transfer_data_from_sd();
+        if (!transfer_data_from_sd()) {
+            present_state &= ~(READ_TRANSFER_ACTIVE | DAT_LINE_ACTIVE |
+                               COMMAND_INHIBIT_DAT);
+            irq.write(true);
+            return buffer_data_port;
+        }
         set_present_state(BUFFER_READ_ENABLE);
     }
 
@@ -291,17 +341,24 @@ void sdhci::write_buffer_data_port(u32 val) {
     buffer_data_port = val;
     transfer_data_from_port();
 
-    u32 blksz = block_size & 0x0fff;
+    u32 blksz = min<u32>(block_size & 0x0fff, sizeof(m_buffer) - 2);
     if (m_bufptr >= blksz) { // block is completely written
         set_present_state(~BUFFER_WRITE_ENABLE);
-        block_count_16_bit -= 1;
+        if (block_count_16_bit > 0)
+            block_count_16_bit -= 1;
         m_bufptr = 0;
 
-        u16 crc = crc16(m_buffer, (block_size & 0x0fff));
+        u16 crc = crc16(m_buffer, blksz);
         m_buffer[blksz + 0] = (u8)(crc >> 8);
         m_buffer[blksz + 1] = (u8)(crc >> 0);
 
-        transfer_data_to_sd();
+        if (!transfer_data_to_sd()) {
+            present_state &= ~(WRITE_TRANSFER_ACTIVE | DAT_LINE_ACTIVE |
+                               COMMAND_INHIBIT_DAT);
+            irq.write(true);
+            buffer_data_port = val;
+            return;
+        }
 
         if (block_count_16_bit == 0) { // all the data blocks are written
             set_present_state(~WRITE_TRANSFER_ACTIVE);
@@ -326,31 +383,37 @@ void sdhci::write_clock_ctrl(u16 val) {
 }
 
 void sdhci::write_software_reset(u8 val) {
-    switch (val) {
-    case RESET_ALL:
+    if (val & RESET_ALL) {
         reset();
-        break;
+    } else {
+        if (val & RESET_CMD_LINE) {
+            present_state &= ~0x00000001;
+            normal_int_stat &= ~0x0001;
+        }
 
-    case RESET_CMD_LINE:
-        present_state &= ~0x00000001;
-        normal_int_stat &= ~0x0001;
-        break;
+        if (val & RESET_DAT_LINE) {
+            present_state &= ~0x00000f06;
+            normal_int_stat &= ~0x003e;
+            m_bufptr = 0;
+            m_dma_active = false;
+            if (m_dma_paused) {
+                m_dma_abort = true;
+                m_dma_paused = false;
+                m_dma_start.notify(SC_ZERO_TIME);
+            }
+        }
 
-    case RESET_DAT_LINE:
-        present_state &= ~0x00000f06;
-        normal_int_stat &= ~0x003e;
-        break;
-
-    default:
-        VCML_ERROR("invalid reset identifier %d", val);
+        if (!normal_int_stat)
+            irq.write(false);
     }
 
-    software_reset &= val;
+    software_reset = 0;
 }
 
 void sdhci::write_normal_int_stat(u16 val) {
-    irq.write(false);
-    normal_int_stat &= ~val; // RW1C functionality
+    normal_int_stat &= ~(val & ~INT_ERROR); // RW1C functionality (bit 15 is ROC)
+    if (!normal_int_stat)
+        irq.write(false);
 }
 
 void sdhci::write_error_int_stat(u16 val) {
@@ -370,26 +433,50 @@ u32 sdhci::read_capabilities() {
     return dma_enabled ? (caps | 0x00400000) : (caps & ~0x00400000);
 }
 
-void sdhci::dma_thread() {
-    u32 boundary = 0;
-    tlm_response_status rs;
+bool sdhci::dma_wait_boundary() {
+    normal_int_stat |= INT_DMA_INTERRUPT;
+    irq.write(true);
+    m_dma_paused = true;
+    wait(m_dma_start);
+    m_dma_paused = false;
+    return !m_dma_abort;
+}
 
+void sdhci::dma_thread() {
     while (true) {
         wait(m_dma_start);
+        if (!m_dma_active)
+            continue;
 
-        // normally the boundary should be 512K-12 bytes, i.e. 524276 bytes
-        boundary = (4096 << ((block_size & 0x7000) >> 12)) - 12;
+        u32 boundary = 1u << (12 + ((block_size & 0x7000) >> 12));
+        bool sd_err = false;
+        tlm_response_status rs = TLM_OK_RESPONSE;
 
         if (m_cmd.status == SD_OK_TX_RDY) {
-            rs = dma_read(boundary);
+            rs = dma_read(boundary, sd_err);
         } else if (m_cmd.status == SD_OK_RX_RDY) {
-            rs = dma_write(boundary);
+            rs = dma_write(boundary, sd_err);
         } else {
-            VCML_ERROR("illegal state for DMA command");
+            log_warn("illegal state for DMA command");
+            m_dma_active = false;
+            continue;
+        }
+
+        m_dma_active = false;
+        if (m_dma_abort) {
+            m_dma_abort = false;
+            continue;
         }
 
         if (failed(rs))
             log_warn("DMA failed: %s", tlm_response_to_str(rs));
+
+        if (sd_err) {
+            present_state &= ~(READ_TRANSFER_ACTIVE | WRITE_TRANSFER_ACTIVE |
+                               DAT_LINE_ACTIVE | COMMAND_INHIBIT_DAT);
+            irq.write(true);
+            continue;
+        }
 
         set_present_state(~DAT_LINE_ACTIVE);
         normal_int_stat |= INT_TRANSFER_COMPLETE;
@@ -397,62 +484,98 @@ void sdhci::dma_thread() {
     }
 }
 
-tlm_response_status sdhci::dma_read(u32 boundary) {
-    u32 offset = 0;
-    u32 blksz = block_size & 0xfff;
-    tlm_response_status rs;
+tlm_response_status sdhci::dma_read(u32 boundary, bool& sd_err) {
+    u32 blksz = min<u32>(block_size & 0xfff, sizeof(m_buffer) - 2);
+    tlm_response_status rs = TLM_OK_RESPONSE;
+
+    if (blksz == 0)
+        return rs;
 
     while (true) {
-        if (offset + blksz >= boundary) {
-            // this never happens with Linux...
-            VCML_ERROR("SDMA boundary exceeded, not implemented");
+        u32 blk_off = 0;
+        while (blk_off < blksz) {
+            u32 rem = boundary - (sdma_system_address & (boundary - 1));
+            u32 chunk = min(blksz - blk_off, rem);
+
+            rs = out.write(sdma_system_address, m_buffer + blk_off, chunk);
+            if (failed(rs))
+                return rs;
+
+            sdma_system_address += chunk;
+            blk_off += chunk;
+
+            if (blk_off < blksz &&
+                (sdma_system_address & (boundary - 1)) == 0) {
+                if (!dma_wait_boundary())
+                    return TLM_OK_RESPONSE;
+            }
         }
 
-        rs = out.write(sdma_system_address, m_buffer, blksz);
-        if (failed(rs))
-            break;
-
-        sdma_system_address += blksz;
-        offset += blksz;
-
-        block_count_16_bit -= 1;
+        if (block_count_16_bit > 0)
+            block_count_16_bit -= 1;
         if (block_count_16_bit == 0)
             break;
 
-        transfer_data_from_sd();
+        if ((sdma_system_address & (boundary - 1)) == 0) {
+            if (!dma_wait_boundary())
+                return TLM_OK_RESPONSE;
+        }
+
+        if (!transfer_data_from_sd()) {
+            sd_err = true;
+            break;
+        }
     }
 
     return rs;
 }
 
-tlm_response_status sdhci::dma_write(u32 boundary) {
-    u32 offset = 0;
-    u32 blksz = block_size & 0xfff;
+tlm_response_status sdhci::dma_write(u32 boundary, bool& sd_err) {
+    u32 blksz = min<u32>(block_size & 0xfff, sizeof(m_buffer) - 2);
     u16 crc;
-    tlm_response_status rs;
+    tlm_response_status rs = TLM_OK_RESPONSE;
+
+    if (blksz == 0)
+        return rs;
 
     while (true) {
-        if (offset + blksz >= boundary) {
-            // this is never happens with Linux...
-            VCML_ERROR("SDMA boundary exceeded, not implemented");
+        u32 blk_off = 0;
+        while (blk_off < blksz) {
+            u32 rem = boundary - (sdma_system_address & (boundary - 1));
+            u32 chunk = min(blksz - blk_off, rem);
+
+            rs = out.read(sdma_system_address, m_buffer + blk_off, chunk);
+            if (failed(rs))
+                return rs;
+
+            sdma_system_address += chunk;
+            blk_off += chunk;
+
+            if (blk_off < blksz &&
+                (sdma_system_address & (boundary - 1)) == 0) {
+                if (!dma_wait_boundary())
+                    return TLM_OK_RESPONSE;
+            }
         }
-
-        rs = out.read(sdma_system_address, m_buffer, blksz);
-        if (failed(rs))
-            break;
-
-        sdma_system_address += blksz;
-        offset += blksz;
 
         crc = crc16(m_buffer, blksz);
         m_buffer[blksz + 0] = (u8)(crc >> 8);
         m_buffer[blksz + 1] = (u8)(crc >> 0);
 
-        transfer_data_to_sd();
+        if (!transfer_data_to_sd()) {
+            sd_err = true;
+            break;
+        }
 
-        block_count_16_bit -= 1;
+        if (block_count_16_bit > 0)
+            block_count_16_bit -= 1;
         if (block_count_16_bit == 0)
             break;
+
+        if ((sdma_system_address & (boundary - 1)) == 0) {
+            if (!dma_wait_boundary())
+                return TLM_OK_RESPONSE;
+        }
     }
 
     return rs;
@@ -462,6 +585,9 @@ sdhci::sdhci(const sc_module_name& nm):
     peripheral(nm),
     m_cmd(),
     m_bufptr(0),
+    m_dma_active(false),
+    m_dma_paused(false),
+    m_dma_abort(false),
     m_dma_start("dma_start"),
     sdma_system_address("sdma_system_address", 0x000, 0x00000000),
     block_size("block_size", 0x004, 0x0000),
@@ -495,6 +621,7 @@ sdhci::sdhci(const sc_module_name& nm):
     sd_out("sd_out") {
     sdma_system_address.sync_on_write();
     sdma_system_address.allow_read_write();
+    sdma_system_address.on_write(&sdhci::write_sdma_system_address);
 
     block_size.sync_never();
     block_size.allow_read_write();
@@ -587,7 +714,15 @@ sdhci::~sdhci() {
 
 void sdhci::reset() {
     peripheral::reset();
+    m_bufptr = 0;
+    m_dma_active = false;
+    if (m_dma_paused) {
+        m_dma_abort = true;
+        m_dma_paused = false;
+        m_dma_start.notify(SC_ZERO_TIME);
+    }
     capabilities[0] = CAPABILITY_VALUES_0;
+    irq.write(false);
 }
 
 VCML_EXPORT_MODEL(vcml::sd::sdhci, name, args) {

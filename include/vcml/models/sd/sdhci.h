@@ -76,11 +76,12 @@ private:
     void store_response();
     void set_present_state(unsigned int state);
 
-    void transfer_data_from_sd();
-    void transfer_data_to_sd();
+    bool transfer_data_from_sd();
+    bool transfer_data_to_sd();
     void transfer_data_from_port();
     void transfer_data_to_port();
 
+    void write_sdma_system_address(u32 val);
     void write_cmd(u16 val);
     u32 read_buffer_data_port(bool debug);
     void write_buffer_data_port(u32 val);
@@ -90,11 +91,15 @@ private:
     void write_error_int_stat(u16 val);
     u32 read_capabilities();
 
+    bool dma_wait_boundary();
     void dma_thread();
 
-    tlm_response_status dma_read(u32 boundary);
-    tlm_response_status dma_write(u32 boundary);
+    tlm_response_status dma_read(u32 boundary, bool& sd_err);
+    tlm_response_status dma_write(u32 boundary, bool& sd_err);
 
+    bool m_dma_active;
+    bool m_dma_paused;
+    bool m_dma_abort;
     sc_event m_dma_start;
 
 public:
