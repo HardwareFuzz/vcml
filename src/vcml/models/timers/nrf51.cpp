@@ -16,11 +16,13 @@ namespace timers {
 constexpr u64 NSEC_PER_SEC = 1000000000ull;
 
 u32 nrf51::time_to_ticks(const sc_time& t) const {
-    return (time_to_ns(t) * (clk.get_hz() >> prescaler)) / NSEC_PER_SEC;
+    u32 ps = prescaler & 0xfu;
+    return (time_to_ns(t) * (clk.get_hz() >> ps)) / NSEC_PER_SEC;
 }
 
 sc_time nrf51::ticks_to_time(u32 ticks) const {
-    hz_t scale = clk.get_hz() >> prescaler;
+    u32 ps = prescaler & 0xfu;
+    hz_t scale = clk.get_hz() >> ps;
     if (scale == 0)
         return SC_ZERO_TIME;
 
@@ -56,7 +58,7 @@ u32 nrf51::next_deadline() const {
             continue;
 
         if (ticks > cc[i])
-            next = counter_mask() - ticks + cc[i];
+            next = (counter_mask() - ticks) + 1u + cc[i];
         else
             next = cc[i] - ticks;
 
@@ -73,7 +75,7 @@ void nrf51::update() {
 
     bool doirq = false;
     for (size_t i = 0; i < 4; i++) {
-        if (cc[i] == count) {
+        if (m_running && cc[i] == count) {
             compare[i] = 1;
             if (shorts & bit(i + 0))
                 count = 0;
@@ -87,10 +89,13 @@ void nrf51::update() {
     irq = doirq;
     m_trigger.cancel();
 
-    if (is_timer_mode()) {
+    if (m_running && is_timer_mode()) {
         u32 deadline = next_deadline();
-        if (deadline)
-            m_trigger.notify(ticks_to_time(deadline));
+        if (deadline) {
+            sc_time delay = ticks_to_time(deadline);
+            if (delay > SC_ZERO_TIME)
+                m_trigger.notify(delay);
+        }
     }
 }
 
@@ -110,6 +115,7 @@ void nrf51::write_stop(u32 val) {
 
     count = current_count();
     m_running = false;
+    m_trigger.cancel();
 }
 
 void nrf51::write_count(u32 val) {
@@ -151,7 +157,7 @@ void nrf51::write_intenset(u32 val) {
 }
 
 void nrf51::write_intenclr(u32 val) {
-    m_inten &= val;
+    m_inten &= ~val;
     update();
 }
 
