@@ -71,6 +71,8 @@ private:
     mac_addr m_addr;
 
     void write_cr(u32 val);
+    void write_addrh(u32 val);
+    void write_addrl(u32 val);
     void write_mii_acc(u32 val);
     void write_mii_data(u32 val);
 

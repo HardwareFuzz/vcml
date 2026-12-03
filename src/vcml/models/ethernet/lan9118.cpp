@@ -277,8 +277,7 @@ enum lan_e2p_cmd_bits : u32 {
     E2P_CMD_TIMEOUT = 1u << 9,
     E2P_CMD_MAC_LOADED = 1u << 8,
     E2P_CMD_ADDR_MASK = 0xff,
-    E2P_CMD_MASK = E2P_CMD_ADDR_MASK | E2P_CMD_MAC_LOADED | E2P_CMD_TIMEOUT |
-                   E2P_CMD_RELOAD | E2P_CMD_BUSY,
+    E2P_CMD_MASK = E2P_CMD_ADDR_MASK | E2P_CMD_RELOAD,
 };
 
 enum pkt_cmda_bits : u32 {
@@ -480,6 +479,20 @@ void lan9118_mac::write_cr(u32 val) {
     m_parent.update_irq();
 }
 
+void lan9118_mac::write_addrh(u32 val) {
+    addrh = val & 0xffff;
+    m_addr[4] = (val >> 0) & 0xff;
+    m_addr[5] = (val >> 8) & 0xff;
+}
+
+void lan9118_mac::write_addrl(u32 val) {
+    addrl = val;
+    m_addr[0] = (val >> 0) & 0xff;
+    m_addr[1] = (val >> 8) & 0xff;
+    m_addr[2] = (val >> 16) & 0xff;
+    m_addr[3] = (val >> 24) & 0xff;
+}
+
 void lan9118_mac::write_mii_acc(u32 val) {
     mii_acc = val & MII_ACC_MASK;
     u32 phy_addr = extract(val, 11, 5);
@@ -543,9 +556,11 @@ lan9118_mac::lan9118_mac(const sc_module_name& nm, lan9118& parent):
 
     addrh.sync_always();
     addrh.allow_read_write();
+    addrh.on_write(&lan9118_mac::write_addrh);
 
     addrl.sync_always();
     addrl.allow_read_write();
+    addrl.on_write(&lan9118_mac::write_addrl);
 
     hashh.sync_always();
     hashh.allow_read_write();
@@ -887,6 +902,7 @@ void lan9118::write_tx_data_fifo(u32 val) {
             m_tx_pkt.reset();
             irq_sts |= IRQ_TXE;
             update_irq();
+            break;
         }
 
         m_tx_packets.push_back(m_tx_pkt);
@@ -1012,10 +1028,8 @@ void lan9118::write_hw_cfg(u32 val) {
 
 void lan9118::write_rx_dp_ctrl(u32 val) {
     if (val & RX_DP_CTRL_FF) {
-        size_t length = (read_rx_status_fifo() >> 16) & 0x3ff;
-        size_t offset = extract(rx_cfg.get(), 8, 5);
-        size_t padding = calc_rx_padding(rx_cfg, length, offset);
-        size_t ndw = (length + offset) / 4 + padding;
+        size_t length = (read_rx_status_fifo() & PKT_RXSTS_LEN_MASK) >> 16;
+        size_t ndw = (length + 3) / 4;
         log_debug("triggering fast-forward for %zu dwords", ndw);
 
         while (ndw--)
@@ -1092,13 +1106,20 @@ void lan9118::write_mac_cmd(u32 val) {
 }
 
 void lan9118::write_e2_p_cmd(u32 val) {
-    e2p_cmd = val & E2P_CMD_MASK;
+    e2p_cmd = (val & E2P_CMD_MASK) | (e2p_cmd & E2P_CMD_MAC_LOADED);
     u32 idx = val & E2P_CMD_ADDR_MASK;
 
     switch (e2p_cmd & E2P_CMD_RELOAD) {
-    case E2P_CMD_READ:
-        e2p_data = m_eeprom[idx];
+    case E2P_CMD_READ: {
+        u8 data = 0;
+        if (failed(m_eeprom.read<u8>(idx, data))) {
+            log_debug("EEPROM read out of bounds: %u", idx);
+            e2p_cmd |= E2P_CMD_TIMEOUT;
+        } else {
+            e2p_data = data;
+        }
         break;
+    }
 
     case E2P_CMD_EWDS:
         log_debug("EEPROM write disabled");
@@ -1111,8 +1132,12 @@ void lan9118::write_e2_p_cmd(u32 val) {
         break;
 
     case E2P_CMD_WRITE:
-        if (failed(m_eeprom.write<u8>(idx, e2p_data)))
+        if (idx >= m_eeprom.size()) {
+            log_debug("EEPROM write out of bounds: %u", idx);
+            e2p_cmd |= E2P_CMD_TIMEOUT;
+        } else if (failed(m_eeprom.write<u8>(idx, e2p_data))) {
             log_debug("EEPROM write ignored");
+        }
         break;
 
     case E2P_CMD_WRAL:
@@ -1121,8 +1146,12 @@ void lan9118::write_e2_p_cmd(u32 val) {
         break;
 
     case E2P_CMD_ERASE:
-        if (failed(m_eeprom.write<u8>(idx, 0xff)))
+        if (idx >= m_eeprom.size()) {
+            log_debug("EEPROM erase out of bounds: %u", idx);
+            e2p_cmd |= E2P_CMD_TIMEOUT;
+        } else if (failed(m_eeprom.write<u8>(idx, 0xff))) {
             log_debug("EEPROM write ignored");
+        }
         break;
 
     case E2P_CMD_ERAL:
