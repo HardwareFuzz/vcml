@@ -106,19 +106,20 @@ void pl022::update_irq() {
     rtintr = mis & IRQ_RT;
 
     rxdmasreq = (cr1 & CR1_SSE) && (dmacr & DMACR_RXDMAE) &&
-                (m_rxff.num_used() >= 1) && !rxdmasreq;
-    rxdmasreq = (cr1 & CR1_SSE) && (dmacr & DMACR_RXDMAE) &&
-                (m_rxff.num_used() >= 4) && !rxdmasreq;
+                (m_rxff.num_used() >= 1) && !rxdmaclr;
+    rxdmabreq = (cr1 & CR1_SSE) && (dmacr & DMACR_RXDMAE) &&
+                (m_rxff.num_used() >= 4) && !rxdmaclr;
     txdmasreq = (cr1 & CR1_SSE) && (dmacr & DMACR_TXDMAE) &&
-                (m_txff.num_free() >= 1) && !txdmasreq;
-    txdmasreq = (cr1 & CR1_SSE) && (dmacr & DMACR_TXDMAE) &&
-                (m_txff.num_free() >= 4) && !txdmasreq;
+                (m_txff.num_free() >= 1) && !txdmaclr;
+    txdmabreq = (cr1 & CR1_SSE) && (dmacr & DMACR_TXDMAE) &&
+                (m_txff.num_free() >= 4) && !txdmaclr;
 }
 
 void pl022::update_sclk() {
-    size_t div = cpsr.get_field<CPSR_CPSDVSR>() & ~1u;
+    size_t div = max<size_t>(2, cpsr.get_field<CPSR_CPSDVSR>() & ~1u);
     size_t scr = cr0.get_field<CR0_SCR>();
-    sclk = clk / (div * (1 + scr));
+    size_t denom = div * (1 + scr);
+    sclk = clk > 0 ? max<hz_t>(1, clk / denom) : 0;
 }
 
 void pl022::transmit() {
@@ -126,10 +127,13 @@ void pl022::transmit() {
         wait(m_ev);
 
         update_sclk();
+        if (m_txff.empty() || !(cr1 & CR1_SSE) || sclk == 0)
+            continue;
+
         update_cs(true);
         sr |= SR_BSY;
 
-        while (!m_txff.empty() && (cr1 & CR1_SSE)) {
+        while (!m_txff.empty() && (cr1 & CR1_SSE) && sclk > 0) {
             spi_payload tx;
             tx.mosi = m_txff.pop();
             tx.mask = pl022_data_mask(cr0);
@@ -225,6 +229,12 @@ void pl022::write_cr1(u16 val, bool debug) {
         log_warn("spi slave mode not implemented");
         cr1 &= ~CR1_MS;
     }
+
+    if (!debug) {
+        update_irq();
+        if ((cr1 & CR1_SSE) && !m_txff.empty())
+            m_ev.notify(SC_ZERO_TIME);
+    }
 }
 
 void pl022::write_dr(u16 val, bool debug) {
@@ -242,7 +252,7 @@ void pl022::write_dr(u16 val, bool debug) {
 }
 
 void pl022::write_cpsr(u16 val, bool debug) {
-    u16 newdiv = get_field<CPSR_CPSDVSR>(val);
+    u16 newdiv = get_field<CPSR_CPSDVSR>(val) & ~1u;
     u16 olddiv = get_field<CPSR_CPSDVSR>(cpsr);
 
     if (newdiv < 2)
@@ -251,9 +261,9 @@ void pl022::write_cpsr(u16 val, bool debug) {
         newdiv = 254;
 
     if (newdiv != olddiv) {
-        sr.set_field<CPSR_CPSDVSR>(newdiv);
+        cpsr.set_field<CPSR_CPSDVSR>(newdiv);
         if (!debug)
-            m_ev.notify(SC_ZERO_TIME);
+            update_sclk();
     }
 }
 
@@ -288,7 +298,7 @@ pl022::pl022(const sc_module_name& nm):
     sr("sr", 0x0c, SR_RESET),
     cpsr("cpsr", 0x10, 0x0002),
     imsc("imsc", 0x14, 0x0000),
-    ris("ris", 0x18, IRQ_RX),
+    ris("ris", 0x18, IRQ_TX),
     mis("mis", 0x1c, 0x0000),
     icr("icr", 0x20, 0x0000),
     dmacr("dmacr", 0x24, 0x0000),
@@ -374,6 +384,7 @@ void pl022::reset() {
 
 void pl022::handle_clock_update(hz_t oldclk, hz_t newclk) {
     peripheral::handle_clock_update(oldclk, newclk);
+    update_sclk();
     m_ev.notify(SC_ZERO_TIME);
 }
 
@@ -387,17 +398,19 @@ void pl022::before_end_of_elaboration() {
     if (!rtintr.is_bound())
         rtintr.stub();
 
-    if (!rxdmasreq.is_bound() && !rxdmabreq && !rxdmaclr.is_bound()) {
+    if (!rxdmasreq.is_bound())
         rxdmasreq.stub();
+    if (!rxdmabreq.is_bound())
         rxdmabreq.stub();
+    if (!rxdmaclr.is_bound())
         rxdmaclr.stub();
-    }
 
-    if (!txdmasreq.is_bound() && !txdmabreq && !txdmaclr.is_bound()) {
+    if (!txdmasreq.is_bound())
         txdmasreq.stub();
+    if (!txdmabreq.is_bound())
         txdmabreq.stub();
+    if (!txdmaclr.is_bound())
         txdmaclr.stub();
-    }
 }
 
 VCML_EXPORT_MODEL(vcml::spi::pl022, name, args) {
